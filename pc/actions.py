@@ -1,0 +1,345 @@
+"""Действия Каспера на компьютере: Chrome и папки «Рабочий стол» и «Загрузки».
+
+Уровни доступа:
+  open   — посмотреть/открыть: выполняется сразу;
+  change — изменить (переименовать, переместить, создать папку): после голосового «да»;
+  danger — удалить: после голосового «да» и кнопки на экране; удаляется только в Корзину.
+Каспер трогает только эти две папки и ничего за их пределами.
+"""
+import difflib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.parse
+import webbrowser
+
+SITES = {
+    "ютуб": "https://www.youtube.com", "youtube": "https://www.youtube.com",
+    "гугл": "https://www.google.com", "google": "https://www.google.com",
+    "почту": "https://mail.google.com", "почта": "https://mail.google.com",
+    "почту гугл": "https://mail.google.com", "джимейл": "https://mail.google.com",
+    "википедию": "https://ru.wikipedia.org", "википедия": "https://ru.wikipedia.org",
+    "переводчик": "https://translate.google.com", "гугл переводчик": "https://translate.google.com",
+    "карты": "https://maps.google.com", "гугл карты": "https://maps.google.com",
+    "телеграм": "https://web.telegram.org", "телеграмм": "https://web.telegram.org",
+    "фейсбук": "https://www.facebook.com", "инстаграм": "https://www.instagram.com",
+    "розетку": "https://rozetka.com.ua", "розетка": "https://rozetka.com.ua",
+    "олх": "https://www.olx.ua", "пром": "https://prom.ua",
+    "новую почту": "https://novaposhta.ua", "новая почта": "https://novaposhta.ua",
+    "погоду": "https://www.google.com/search?q=погода", "календарь": "https://calendar.google.com",
+    "диск": "https://drive.google.com", "гугл диск": "https://drive.google.com",
+}
+
+FOLDER_WORDS = {
+    "загрузки": "downloads", "загрузках": "downloads", "загрузок": "downloads",
+    "рабочий стол": "desktop", "рабочем столе": "desktop", "рабочего стола": "desktop",
+}
+
+
+def norm(s):
+    s = (s or "").lower().replace("ё", "е")
+    s = re.sub(r"[^\w\s.:/-]", " ", s)
+    return " ".join(s.split())
+
+
+# ------------------------------------------------------------------ папки
+def _known_folder(guid_str):
+    """Путь к системной папке Windows (учитывает перенос в OneDrive)."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    class GUID(ctypes.Structure):
+        _fields_ = [("Data1", wintypes.DWORD), ("Data2", wintypes.WORD),
+                    ("Data3", wintypes.WORD), ("Data4", ctypes.c_ubyte * 8)]
+
+    import uuid
+    u = uuid.UUID(guid_str)
+    g = GUID(u.fields[0], u.fields[1], u.fields[2], (ctypes.c_ubyte * 8)(*u.bytes[8:]))
+    path = ctypes.c_wchar_p()
+    if ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(g), 0, None, ctypes.byref(path)) != 0:
+        return None
+    result = path.value
+    ctypes.windll.ole32.CoTaskMemFree(path)
+    return result
+
+
+def folders():
+    home = os.path.expanduser("~")
+    desk = _known_folder("B4BFCC3A-DB2C-424C-B029-7FE99A87C641") or os.path.join(home, "Desktop")
+    down = _known_folder("374DE290-123F-4565-9164-39C4925E467B") or os.path.join(home, "Downloads")
+    return {"desktop": desk, "downloads": down}
+
+
+FOLDER_NAMES = {"desktop": "рабочем столе", "downloads": "загрузках"}
+FOLDER_TO = {"desktop": "на рабочий стол", "downloads": "в загрузки"}
+
+
+def inside_allowed(path):
+    real = os.path.realpath(path)
+    for root in folders().values():
+        r = os.path.realpath(root)
+        try:
+            if os.path.commonpath([real, r]) == r:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def list_entries(where=None):
+    out = []
+    for key, root in folders().items():
+        if where and key != where:
+            continue
+        try:
+            for name in os.listdir(root):
+                if name.lower() in ("desktop.ini", "thumbs.db") or name.startswith("~$"):
+                    continue
+                full = os.path.join(root, name)
+                try:
+                    mtime = os.path.getmtime(full)
+                except OSError:
+                    mtime = 0
+                out.append({"name": name, "path": full, "folder": key, "mtime": mtime,
+                            "is_dir": os.path.isdir(full)})
+        except OSError:
+            pass
+    return out
+
+
+def _clean_name(name):
+    base = os.path.splitext(name)[0] if not name.startswith(".") else name
+    return norm(re.sub(r"[_\-.()\[\]]+", " ", base))
+
+
+def find(spoken, where=None):
+    """Ищет файл/папку по сказанному названию. Возвращает (лучший, оценка)."""
+    q = norm(spoken)
+    q = re.sub(r"^(файл|папку|папка|документ)\s+", "", q)
+    if not q:
+        return None, 0
+    qtok = set(q.split())
+    best, best_score = None, 0.0
+    for e in list_entries(where):
+        n = _clean_name(e["name"])
+        ntok = set(n.split())
+        overlap = len(qtok & ntok) / max(len(qtok), 1)
+        ratio = difflib.SequenceMatcher(None, q, n).ratio()
+        score = max(overlap * 0.9 + ratio * 0.1, ratio)
+        if q in n:
+            score = max(score, 0.85)
+        if score > best_score:
+            best, best_score = e, score
+    return best, best_score
+
+
+def describe(e):
+    kind = "папку" if e["is_dir"] else "файл"
+    return f"{kind} «{e['name']}» на {FOLDER_NAMES[e['folder']]}" if e["folder"] == "desktop" \
+        else f"{kind} «{e['name']}» в {FOLDER_NAMES[e['folder']]}"
+
+
+# ------------------------------------------------------------------ Chrome
+def chrome_path():
+    if sys.platform != "win32":
+        return None
+    cands = []
+    try:
+        import winreg
+        for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            try:
+                with winreg.OpenKey(hive, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe") as k:
+                    cands.append(winreg.QueryValue(k, None))
+            except OSError:
+                pass
+    except ImportError:
+        pass
+    for env in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+        base = os.environ.get(env)
+        if base:
+            cands.append(os.path.join(base, "Google", "Chrome", "Application", "chrome.exe"))
+    for c in cands:
+        if c and os.path.exists(c):
+            return c
+    return None
+
+
+def open_url(url):
+    exe = chrome_path()
+    if exe:
+        subprocess.Popen([exe, url], close_fds=True)
+    else:
+        webbrowser.open(url)
+
+
+def open_path(path):
+    if sys.platform == "win32":
+        os.startfile(path)  # noqa
+    else:
+        subprocess.Popen(["xdg-open", path])
+
+
+def to_trash(path):
+    from send2trash import send2trash
+    send2trash(path)
+
+
+# ------------------------------------------------------------------ разбор команд
+class Plan:
+    """Что сделать: level = open/change/danger, run = функция, say = что сказать."""
+
+    def __init__(self, level, say, run=None, confirm=None, undo=None):
+        self.level, self.say, self.run, self.confirm, self.undo = level, say, run, confirm, undo
+
+
+def _folder_of(text):
+    for w, key in FOLDER_WORDS.items():
+        if w in text:
+            return key
+    return None
+
+
+def _strip_where(s):
+    return re.sub(r"\s*(в|из|на|с)\s+(загрузк\w*|рабоч\w+\s+стол\w*)\s*$", "", s).strip()
+
+
+def _site_url(name):
+    n = norm(name)
+    n = re.sub(r"^(сайт|страницу)\s+", "", n)
+    if n in SITES:
+        return SITES[n]
+    dom = n.replace(" точка ", ".").replace(" ", "")
+    if re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+(/\S*)?", dom):
+        return "https://" + dom
+    return None
+
+
+def plan(text, last_undo=None):
+    """Разбирает фразу. Возвращает Plan или None (тогда команду обработает сервер)."""
+    t = norm(text)
+    t = re.sub(r"^(каспер|пожалуйста)\s+", "", t)
+
+    # --- браузер ---
+    m = re.match(r"^(?:загугли|погугли|найди в гугле|поищи в гугле|найди в браузере|поищи в браузере|"
+                 r"открой в браузере поиск)\s+(.+)$", t)
+    if m:
+        q = m.group(1)
+        return Plan("open", f"Открываю поиск: {q}.",
+                    lambda: open_url("https://www.google.com/search?q=" + urllib.parse.quote(q)))
+    if re.fullmatch(r"(открой|запусти|включи)\s+(браузер|хром|chrome|гугл хром)", t):
+        return Plan("open", "Открываю браузер.", lambda: open_url("https://www.google.com"))
+
+    # --- папки ---
+    m = re.fullmatch(r"(?:открой|покажи)\s+(?:папку\s+)?(загрузки|рабочий стол)", t)
+    if m:
+        key = FOLDER_WORDS[m.group(1)]
+        return Plan("open", "Открываю.", lambda: open_path(folders()[key]))
+    m = re.match(r"^(?:что|какие файлы|какие новые файлы|что нового)\s+(?:лежит\s+|есть\s+|у меня\s+)?"
+                 r"(в загрузках|на рабочем столе)", t)
+    if m:
+        key = _folder_of(m.group(1))
+        items = sorted(list_entries(key), key=lambda e: -e["mtime"])[:5]
+        if not items:
+            return Plan("open", "Там пусто.")
+        names = ", ".join(os.path.splitext(e["name"])[0] for e in items)
+        return Plan("open", f"Последние: {names}.")
+
+    # --- отменить последнее изменение ---
+    if re.fullmatch(r"(отмени|верни)\s+(последнее действие|как было|обратно|изменение)", t):
+        if not last_undo:
+            return Plan("open", "Нечего отменять.")
+        return Plan("change", "Вернуть как было?", last_undo, confirm="Отменить последнее изменение?")
+
+    # --- удалить (только в Корзину) ---
+    m = re.match(r"^(?:удали|сотри|выкинь)\s+(.+)$", t)
+    if m and not re.search(r"заметк|напоминани", t):
+        where = _folder_of(m.group(1))
+        name = _strip_where(m.group(1))
+        e, score = find(name, where)
+        if not e or score < 0.5:
+            return Plan("open", f"Не нашёл «{name}» на рабочем столе и в загрузках.")
+        path = e["path"]
+
+        def run():
+            if not inside_allowed(path):
+                raise PermissionError("вне разрешённых папок")
+            to_trash(path)
+        return Plan("danger", "Готово, удалил в Корзину.", run,
+                    confirm=f"Удалить {describe(e)}? Это уйдёт в Корзину.")
+
+    # --- переименовать ---
+    m = re.match(r"^переименуй\s+(.+?)\s+в\s+(.+)$", t)
+    if m:
+        e, score = find(_strip_where(m.group(1)))
+        if not e or score < 0.5:
+            return Plan("open", f"Не нашёл «{m.group(1)}».")
+        new_base = m.group(2).strip()
+        ext = "" if e["is_dir"] else os.path.splitext(e["name"])[1]
+        new_name = re.sub(r'[\\/:*?"<>|]', "", new_base) + ext
+        src = e["path"]
+        dst = os.path.join(os.path.dirname(src), new_name)
+        if os.path.exists(dst):
+            return Plan("open", f"Файл «{new_name}» уже есть.")
+
+        def run():
+            if not inside_allowed(src) or not inside_allowed(os.path.dirname(dst)):
+                raise PermissionError
+            os.rename(src, dst)
+        return Plan("change", "Готово, переименовал.", run,
+                    confirm=f"Переименовать {describe(e)} в «{new_name}»?",
+                    undo=lambda: os.rename(dst, src))
+
+    # --- переместить ---
+    m = re.match(r"^(?:перемести|перенеси|переложи)\s+(.+?)\s+(в загрузки|на рабочий стол)$", t)
+    if m:
+        target = FOLDER_WORDS[m.group(2).split(" ", 1)[1]]
+        e, score = find(m.group(1))
+        if not e or score < 0.5:
+            return Plan("open", f"Не нашёл «{m.group(1)}».")
+        if e["folder"] == target:
+            return Plan("open", "Он уже там.")
+        src = e["path"]
+        dst = os.path.join(folders()[target], e["name"])
+        if os.path.exists(dst):
+            return Plan("open", "Там уже есть файл с таким названием.")
+
+        def run():
+            shutil.move(src, dst)
+        return Plan("change", "Готово, переместил.", run,
+                    confirm=f"Переместить {describe(e)} {FOLDER_TO[target]}?",
+                    undo=lambda: shutil.move(dst, src))
+
+    # --- создать папку ---
+    m = re.match(r"^(?:создай|сделай)\s+(?:новую\s+)?папку\s+(.+?)(?:\s+(в загрузках|на рабочем столе))?$", t)
+    if m:
+        key = FOLDER_WORDS.get(m.group(2) or "", "desktop")
+        name = re.sub(r'[\\/:*?"<>|]', "", m.group(1)).strip()
+        path = os.path.join(folders()[key], name)
+        if os.path.exists(path):
+            return Plan("open", "Такая папка уже есть.")
+        return Plan("change", "Готово, создал папку.", lambda: os.makedirs(path),
+                    confirm=f"Создать папку «{name}» на {FOLDER_NAMES[key]}?"
+                    if key == "desktop" else f"Создать папку «{name}» в {FOLDER_NAMES[key]}?",
+                    undo=lambda: os.rmdir(path))
+
+    # --- открыть сайт или файл ---
+    m = re.match(r"^(?:открой|запусти|покажи)\s+(.+)$", t)
+    if m:
+        what = m.group(1)
+        url = _site_url(what)
+        if url:
+            return Plan("open", "Открываю.", lambda: open_url(url))
+        e, score = find(_strip_where(what), _folder_of(what))
+        if e and score >= 0.5:
+            path = e["path"]
+            return Plan("open", f"Открываю {os.path.splitext(e['name'])[0]}.", lambda: open_path(path))
+        if re.match(r"^(сайт|страницу)\s", what):
+            q = re.sub(r"^(сайт|страницу)\s+", "", what)
+            return Plan("open", f"Ищу сайт {q}.",
+                        lambda: open_url("https://www.google.com/search?q=" + urllib.parse.quote(q)))
+        return None  # пусть сервер попробует понять
+    return None

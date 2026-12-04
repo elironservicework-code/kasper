@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: pc
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: windows-latest
@@ -25,35 +29,23 @@ jobs:
       - name: Build Kasper.exe
         run: pyinstaller --noconfirm --windowed --name Kasper --collect-all vosk --collect-all sherpa_onnx --collect-all _sounddevice_data --hidden-import pystray._win32 pc/kasper_pc.py
 
-      - name: Speech models (Vosk + voice Irina)
+      - name: Speech models (Vosk ru+uk, voices Ruslan + Mykyta)
         shell: bash
         run: |
-          mkdir -p dist/Kasper/models
-          curl -fsSL -o vosk.zip https://alphacephei.com/vosk/models/vosk-model-small-ru-0.22.zip
-          unzip -q vosk.zip
-          mv vosk-model-small-ru-0.22 dist/Kasper/models/vosk-ru
-          curl -fsSL -o voice.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-ru_RU-irina-medium.tar.bz2
-          tar xjf voice.tar.bz2
-          mv vits-piper-ru_RU-irina-medium dist/Kasper/models/voice
-          ls dist/Kasper/models/voice
-
-      - name: Voice debug
-        shell: bash
-        continue-on-error: true
-        env:
-          PYTHONUTF8: '1'
-        run: |
-          cat > vdbg.py <<'EOF'
-          import sherpa_onnx, glob
-          print('sherpa', sherpa_onnx.__version__)
-          d = 'dist/Kasper/models/voice'
-          cfg = sherpa_onnx.OfflineTtsConfig(model=sherpa_onnx.OfflineTtsModelConfig(vits=sherpa_onnx.OfflineTtsVitsModelConfig(model=glob.glob(d + '/*.onnx')[0], lexicon='', tokens=d + '/tokens.txt', data_dir=d + '/espeak-ng-data'), provider='cpu', num_threads=2, debug=True))
-          tts = sherpa_onnx.OfflineTts(cfg)
-          for t in ['Hello world.', '\u041f\u0440\u043e\u0432\u0435\u0440\u043a\u0430 \u0441\u0432\u044f\u0437\u0438.']:
-              a = tts.generate(t, sid=0, speed=1.0)
-              print(repr(t), len(a.samples), a.sample_rate)
-          EOF
-          python vdbg.py
+          set -e
+          M=dist/Kasper/models
+          mkdir -p $M
+          curl -fsSL -o vru.zip https://alphacephei.com/vosk/models/vosk-model-small-ru-0.22.zip
+          unzip -q vru.zip && mv vosk-model-small-ru-0.22 $M/vosk-ru
+          curl -fsSL -o vuk.zip https://alphacephei.com/vosk/models/vosk-model-small-uk-v3-small.zip
+          unzip -q vuk.zip && mv vosk-model-small-uk-v3-small $M/vosk-uk
+          B=https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models
+          curl -fsSL -o tru.tar.bz2 $B/vits-piper-ru_RU-ruslan-medium.tar.bz2
+          tar xjf tru.tar.bz2 && mv vits-piper-ru_RU-ruslan-medium $M/voice-ru
+          curl -fsSL -o tuk.tar.bz2 $B/vits-piper-uk_UA-ukrainian_tts-medium.tar.bz2
+          tar xjf tuk.tar.bz2 && mv vits-piper-uk_UA-ukrainian_tts-medium $M/voice-uk
+          ls $M/*
+          grep -o '"speaker_id_map"[^}]*}' $M/voice-uk/*.json || true
 
       - name: Self-test
         shell: pwsh

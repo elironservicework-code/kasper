@@ -1,0 +1,59 @@
+name: PC app
+
+on:
+  push:
+    branches: [main]
+    paths: ['pc/**', '.github/workflows/pc.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Python packages
+        run: pip install vosk sounddevice numpy sherpa-onnx pystray pillow send2trash pyinstaller
+
+      - name: Build Kasper.exe
+        run: pyinstaller --noconfirm --windowed --name Kasper --collect-all vosk --collect-all sherpa_onnx --collect-all _sounddevice_data --hidden-import pystray._win32 pc/kasper_pc.py
+
+      - name: Speech models (Vosk + voice Irina)
+        shell: bash
+        run: |
+          mkdir -p dist/Kasper/models
+          curl -fsSL -o vosk.zip https://alphacephei.com/vosk/models/vosk-model-small-ru-0.22.zip
+          unzip -q vosk.zip
+          mv vosk-model-small-ru-0.22 dist/Kasper/models/vosk-ru
+          curl -fsSL -o voice.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-ru_RU-irina-medium.tar.bz2
+          tar xjf voice.tar.bz2
+          mv vits-piper-ru_RU-irina-medium dist/Kasper/models/voice
+          ls dist/Kasper/models/voice
+
+      - name: Self-test
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath dist\Kasper\Kasper.exe -ArgumentList '--selftest' -Wait -PassThru
+          Get-Content "$env:APPDATA\Kasper\selftest.txt"
+          if ($p.ExitCode -ne 0) { Get-Content "$env:APPDATA\Kasper\kasper.log" -ErrorAction SilentlyContinue; exit 1 }
+
+      - name: Zip
+        shell: pwsh
+        run: Compress-Archive -Path dist\Kasper -DestinationPath Kasper-PC.zip
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: pc-latest
+          name: Каспер для ПК (Windows)
+          make_latest: false
+          files: Kasper-PC.zip
+          body: |
+            Скачать: https://github.com/${{ github.repository }}/releases/download/pc-latest/Kasper-PC.zip
+            Сборка №${{ github.run_number }}

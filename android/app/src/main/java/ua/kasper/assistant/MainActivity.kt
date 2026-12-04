@@ -184,7 +184,8 @@ class MainActivity : AppCompatActivity() {
         textInput.setText("")
         dialogView.text = "Ты: $t\nКаспер: …"
         io.execute {
-            val a = try { api.ask(t, KasperService.DEVICE).optString("say") }
+            val l = if (Regex("[іїєґ]").containsMatchIn(t.lowercase())) "uk" else "ru"
+            val a = try { api.ask(t, KasperService.DEVICE, l).optString("say") }
                     catch (e: Exception) { Offline.answer(t) ?: "Нет связи с сервером." }
             runOnUiThread { dialogView.text = "Ты: $t\nКаспер: $a" }
         }

@@ -1,0 +1,299 @@
+"""Мозг Каспера: понимает фразу и решает, что ответить."""
+import logging
+import re
+import time
+from collections import deque
+from datetime import datetime
+
+import services
+import lang_uk
+from rutext import normalize, parse_reminder, say_time, say_when, short_speech
+
+log = logging.getLogger("kasper")
+
+WEEKDAYS = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
+MONTHS = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа",
+          "сентября", "октября", "ноября", "декабря"]
+
+HELP = ("Я умею: говорить время и дату, записывать и читать заметки, ставить напоминания, "
+        "рассказывать погоду и искать в интернете. Например: «напомни через десять минут "
+        "выключить чайник».")
+NO_LLM = ("Свободный разговор включим чуть позже, когда подключим бесплатный ИИ. "
+          "А пока я умею: время, заметки, напоминания, погода и поиск.")
+BUSY = "Умный режим сейчас занят. Команды выполняю: время, заметки, напоминания, погода и поиск."
+
+YES = {"да", "ага", "конечно", "давай", "подтверждаю", "выполняй", "угу", "да да"}
+NO = {"нет", "не надо", "отмена", "не", "стоп", "отбой"}
+
+
+def R(say, intent, expect_reply=False, action=None):
+    return {"say": say, "intent": intent, "expect_reply": expect_reply, "action": action}
+
+
+class Brain:
+    def __init__(self, store, get_cfg):
+        self.store = store
+        self.get_cfg = get_cfg
+        self.llm = services.Gemini()
+        self.pending = {}   # device -> (kind, data, expires)
+        self.lang = "ru"
+        self.history = {}   # device -> (deque, last_ts)
+
+    # ------------------------------------------------------------
+    def handle(self, text, device="unknown", lang="ru"):
+        cfg = self.get_cfg()
+        self.lang = "uk" if lang == "uk" else "ru"
+        if self.lang == "uk":
+            t = lang_uk.to_ru(normalize(lang_uk.prep(text)))
+        else:
+            t = normalize(text)
+        t = re.sub(r"^(каспер|эй каспер|слушай каспер)\s*", "", t).strip()
+        if not t:
+            return R("Слушаю.", "empty", expect_reply=True)
+
+        # продолжение диалога («Что записать?» → ответ)
+        p = self.pending.pop(device, None)
+        if p and p[2] > time.time():
+            res = self._continue(p, t, text, device, cfg)
+            if res:
+                return res
+
+        for fn in (self._small, self._time, self._reminders, self._notes,
+                   self._weather, self._wake_pc, self._search):
+            res = fn(t, text, device, cfg)
+            if res:
+                log.info("intent=%s device=%s", res["intent"], device)
+                return res
+        res = self._chat(t, text, device, cfg)
+        log.info("intent=%s device=%s", res["intent"], device)
+        return res
+
+    def _p(self, raw):
+        """Текст для разбора времени: украинский переводим в русские слова."""
+        if getattr(self, "lang", "ru") == "uk":
+            return lang_uk.to_ru(normalize(lang_uk.prep(raw)))
+        return raw
+
+    def _ask_more(self, device, kind, data=None, ttl=60):
+        self.pending[device] = (kind, data, time.time() + ttl)
+
+    def _continue(self, p, t, raw, device, cfg):
+        kind, data, _ = p
+        if kind == "note_text":
+            if t in NO:
+                return R("Хорошо, не записываю.", "note_cancel")
+            return self._save_note(raw.strip(), device)
+        if kind == "search_query":
+            if t in NO:
+                return R("Хорошо.", "search_cancel")
+            return self._do_search(t, device, cfg)
+        if kind == "reminder_text":
+            if t in NO:
+                return R("Хорошо, не ставлю.", "reminder_cancel")
+            due, rest = parse_reminder(self._p(raw), datetime.now())
+            if due:
+                return self._make_reminder(due, rest or "напоминание", device)
+            return R("Не понял время. Скажи, например: через десять минут или завтра в девять.",
+                     "reminder_need_time")
+        if kind == "reminder_when":
+            due, _ = parse_reminder(self._p(raw), datetime.now())
+            if not due:
+                return R("Не понял время. Попробуй ещё раз: например, в шесть вечера.",
+                         "reminder_need_time")
+            return self._make_reminder(due, data, device)
+        if kind == "confirm_delete_note":
+            if t in YES:
+                self.store.delete_note(data[0])
+                return R("Готово, удалил.", "note_deleted")
+            return R("Хорошо, оставляю.", "note_kept")
+        if kind == "confirm_cancel_reminder":
+            if t in YES:
+                self.store.cancel_reminder(data[0])
+                return R("Готово, напоминание отменено.", "reminder_cancelled")
+            return R("Хорошо, оставляю.", "reminder_kept")
+        return None
+
+    # ------------------------------------------------------------
+    def _small(self, t, raw, device, cfg):
+        if t in ("стоп", "отмена", "ничего", "не надо", "хватит", "все"):
+            return R("Хорошо.", "stop")
+        if t in ("спасибо", "спасибо каспер", "благодарю"):
+            return R("Пожалуйста!", "thanks")
+        if re.search(r"что ты (умеешь|можешь)|^помощь$|^помоги$|какие (есть )?команды", t):
+            return R(HELP, "help")
+        if re.fullmatch(r"(ты тут|ты здесь|ты слышишь|проверка( связи)?|тест)", t):
+            return R("Да, я на связи.", "ping")
+        return None
+
+    def _time(self, t, raw, device, cfg):
+        now = datetime.now()
+        if re.search(r"который час|сколько (сейчас )?времени|^время$|^сколько время$|^какое время$", t):
+            return R(f"Сейчас {say_time(now)}.", "time")
+        if re.search(r"какое (сегодня )?число|какая (сегодня )?дата|какой (сегодня )?день( недели)?$|"
+                     r"^какой сегодня день", t):
+            return R(f"Сегодня {WEEKDAYS[now.weekday()]}, {now.day} {MONTHS[now.month - 1]}.",
+                     "date")
+        return None
+
+    # ---------------- напоминания ----------------
+    def _reminders(self, t, raw, device, cfg):
+        now = datetime.now()
+        if re.search(r"(мои|какие|список|покажи|прочитай) (у меня )?напоминани", t):
+            rows = self.store.upcoming(now.timestamp(), 5)
+            if not rows:
+                return R("Активных напоминаний нет.", "reminders_list")
+            parts = [f"{say_when(datetime.fromtimestamp(d), now)} — {txt}" for _, d, txt in rows]
+            return R("Напоминания: " + "; ".join(parts) + ".", "reminders_list")
+        if re.search(r"(отмени|удали|убери) (последнее )?напоминани", t):
+            row = self.store.last_created_upcoming(now.timestamp())
+            if not row:
+                return R("Нет напоминаний, которые можно отменить.", "reminder_cancel_none")
+            when = say_when(datetime.fromtimestamp(row[1]), now)
+            self._ask_more(device, "confirm_cancel_reminder", row)
+            return R(f"Отменить напоминание {when}: {row[2]}? Скажи «да» или «нет».",
+                     "reminder_cancel_ask", expect_reply=True)
+        if re.match(r"^(напомни|напомнить|поставь напоминание|создай напоминание|"
+                    r"сделай напоминание|добавь напоминание)\b", t):
+            due, rest = parse_reminder(self._p(raw), now)
+            if not rest and not due:
+                self._ask_more(device, "reminder_text")
+                return R("О чём и когда напомнить?", "reminder_ask", expect_reply=True)
+            if not due:
+                self._ask_more(device, "reminder_when", rest)
+                return R("Когда напомнить?", "reminder_ask_when", expect_reply=True)
+            return self._make_reminder(due, rest or "напоминание", device)
+        return None
+
+    def _make_reminder(self, due, text, device):
+        now = datetime.now()
+        self.store.add_reminder(due.timestamp(), text, device)
+        return R(f"Сделаю. Напомню {say_when(due, now)}: {text}.", "reminder_add")
+
+    # ---------------- заметки ----------------
+    def _notes(self, t, raw, device, cfg):
+        if re.search(r"(прочитай|покажи|зачитай|какие|мои|что в|список) (у меня |мои )?замет", t):
+            rows = self.store.last_notes(5)
+            if not rows:
+                return R("Заметок пока нет.", "notes_read")
+            total = self.store.count_notes()
+            items = [txt for _, _, txt in rows]
+            head = "Последние заметки: " if total > 5 else "Заметки: "
+            return R(short_speech(head + "; ".join(items) + ".", 600), "notes_read")
+        if re.search(r"(удали|сотри|убери) (последнюю )?заметк", t):
+            rows = self.store.last_notes(1)
+            if not rows:
+                return R("Заметок нет.", "note_delete_none")
+            self._ask_more(device, "confirm_delete_note", rows[0])
+            return R(f"Удалить заметку: {rows[0][2]}? Скажи «да» или «нет».",
+                     "note_delete_ask", expect_reply=True)
+        m = re.match(r"^(?:запиши|запомни|добавь|сделай|создай|новая)\s*"
+                     r"(?:мне\s+)?(?:заметку|в заметки|запись|заметка)?\s*(?:что\s+)?(.*)$", t)
+        if m and re.match(r"^(запиши|запомни|новая заметка|добавь заметку|добавь в заметки|"
+                          r"сделай заметку|создай заметку)", t):
+            body = self._strip_prefix(raw, m.group(1))
+            if not body:
+                self._ask_more(device, "note_text")
+                return R("Что записать?", "note_ask", expect_reply=True)
+            return self._save_note(body, device)
+        if re.match(r"^заметка\s+\S", t):
+            return self._save_note(self._strip_prefix(raw, t[len("заметка"):].strip()), device)
+        return None
+
+    @staticmethod
+    def _strip_prefix(raw, norm_body):
+        """Берёт хвост исходной фразы (с регистром и цифрами), соответствующий norm_body."""
+        if not norm_body:
+            return ""
+        words = raw.strip().split()
+        n = len(norm_body.split())
+        tail = " ".join(words[-n:]) if n <= len(words) else raw.strip()
+        return tail.strip(" .,!?:;—-")
+
+    def _save_note(self, body, device):
+        self.store.add_note(body, device)
+        return R("Готово, записал.", "note_add")
+
+    # ---------------- погода ----------------
+    def _weather(self, t, raw, device, cfg):
+        if not re.search(r"погод|температур|на улице холодно|на улице тепло", t):
+            return None
+        m = re.search(r"(?:погод\w*|температур\w*)\s+(?:завтра\s+|сейчас\s+|сегодня\s+)?"
+                      r"(?:в|во)\s+([а-яa-z]+)", t)
+        city = m.group(1) if m else cfg.get("city", "Киев")
+        if self.lang == "uk":
+            city = lang_uk.CITY_FIX.get(city, city)
+        try:
+            return R(services.weather(city, tomorrow="завтра" in t, lang=self.lang), "weather")
+        except Exception:
+            return R("Не получилось узнать погоду. Похоже, нет связи с сервисом погоды.",
+                     "weather_error")
+
+    # ---------------- пробуждение ПК ----------------
+    def _wake_pc(self, t, raw, device, cfg):
+        if not re.search(r"(разбуди|включи|пробуди|запусти)\s+(мой\s+|домашний\s+)?"
+                         r"(компьютер|комп|пк|ноутбук)", t):
+            return None
+        mac = cfg.get("pc_mac")
+        if not mac:
+            return R("Пробуждение компьютера мы ещё не настроили. Сделаем это на отдельном шаге.",
+                     "wake_not_configured")
+        return R("Бужу компьютер. Сработает, если телефон сейчас в домашнем Wi-Fi.",
+                 "wake_pc", action={"type": "wol", "mac": mac})
+
+    # ---------------- поиск ----------------
+    def _search(self, t, raw, device, cfg):
+        m = re.match(r"^(?:найди|найти|поищи|поиск|погугли|загугли|узнай)\b\s*"
+                     r"(?:мне\s+)?(?:в интернете|в сети|в гугле|информацию)?\s*(?:о|об|про)?\s*(.*)$", t)
+        if m:
+            q = m.group(1).strip()
+            if not q:
+                self._ask_more(device, "search_query")
+                return R("Что найти?", "search_ask", expect_reply=True)
+            return self._do_search(q, device, cfg)
+        m = re.match(r"^(что такое|кто такой|кто такая|кто такие|что значит|что означает)\s+(.+)$", t)
+        if m:
+            return self._do_search(m.group(2), device, cfg, prefer_wiki=True, question=t)
+        return None
+
+    def _do_search(self, q, device, cfg, prefer_wiki=False, question=None):
+        results = services.search(q, prefer_wiki=prefer_wiki, lang=self.lang)
+        if not results:
+            return R("Ничего не нашёл. Возможно, нет связи с интернетом.", "search_empty")
+        if self.llm.available(cfg):
+            ctx = "\n".join(f"- {r['title']}: {r['snippet']}" for r in results[:5])
+            prompt = (f"Вопрос пользователя: {question or q}\nРезультаты поиска:\n{ctx}\n"
+                      "Ответь на вопрос по этим результатам в 2–3 коротких предложениях для озвучки.")
+            try:
+                return R(self.llm.ask(cfg, [], prompt, lang=self.lang), "search_llm")
+            except services.LLMBusy:
+                pass
+        return R("Вот что нашёл: " + short_speech(results[0]["snippet"]), "search")
+
+    # ---------------- свободный разговор ----------------
+    def _chat(self, t, raw, device, cfg):
+        hist, last = self.history.get(device, (deque(maxlen=8), 0))
+        if time.time() - last > 600:
+            hist = deque(maxlen=8)   # через 10 минут тишины разговор забывается
+        if not cfg.get("gemini_api_key"):
+            if re.match(r"^(привет|здравствуй|добрый (день|вечер)|доброе утро)", t):
+                return R("Привет! Слушаю.", "greeting")
+            return R(NO_LLM, "no_llm")
+        try:
+            answer = self.llm.ask(cfg, list(hist), raw, lang=self.lang)
+        except services.LLMBusy:
+            return R(BUSY, "llm_busy")
+        hist.append(("user", raw))
+        hist.append(("model", answer))
+        self.history[device] = (hist, time.time())
+        return R(answer, "chat")
+
+    # ------------------------------------------------------------
+    def due_reminders(self, device):
+        now = datetime.now()
+        out = []
+        for rid, due, text in self.store.due_for(device, now.timestamp()):
+            d = datetime.fromtimestamp(due)
+            late = (now - d).total_seconds() > 120
+            say = (f"Напоминание на {say_time(d)}: {text}." if late else f"Напоминаю: {text}.")
+            out.append({"id": rid, "say": say, "text": text, "due": due})
+        return out

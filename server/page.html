@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Каспер — проверка</title>
+<style>
+  :root { color-scheme: light dark; --acc: #3b6ef5; }
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; max-width: 560px; margin-inline: auto; }
+  h1 { font-size: 22px; margin: 4px 0 4px; }
+  .sub { opacity: .7; margin: 0 0 16px; font-size: 14px; }
+  .row { display: flex; gap: 8px; }
+  input { flex: 1; font-size: 17px; padding: 12px; border-radius: 10px; border: 1px solid #8886; }
+  button { font-size: 16px; padding: 12px 14px; border-radius: 10px; border: 0; background: var(--acc); color: #fff; }
+  .quick { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+  .quick button { background: #8882; color: inherit; font-size: 15px; padding: 10px 12px; }
+  #log { margin-top: 12px; display: flex; flex-direction: column; gap: 8px; }
+  .msg { padding: 10px 12px; border-radius: 10px; line-height: 1.4; }
+  .me { background: #8882; align-self: flex-end; }
+  .k { background: #3b6ef522; }
+  .err { background: #e5484d22; }
+  #status { font-size: 14px; margin-bottom: 8px; }
+</style>
+</head>
+<body>
+<h1>Каспер</h1>
+<p class="sub">Страница проверки. Каспер отвечает текстом и голосом.</p>
+<div id="status">Проверяю связь…</div>
+<div class="row">
+  <input id="q" placeholder="Например: который час" autocomplete="off">
+  <button id="go">Спросить</button>
+</div>
+<div class="quick">
+  <button data-q="Который час?">Который час?</button>
+  <button data-q="Запиши заметку: проверка Каспера">Записать заметку</button>
+  <button data-q="Мои заметки">Мои заметки</button>
+  <button data-q="Напомни через одну минуту проверить Каспера">Напомнить через минуту</button>
+  <button data-q="Какая погода?">Погода</button>
+  <button data-q="Что такое Wake-on-LAN?">Поиск</button>
+</div>
+<div id="log"></div>
+<h2 style="font-size:18px;margin-top:28px">Настройки</h2>
+<p class="sub">Ключ бесплатного ИИ (Gemini) — для свободного разговора.</p>
+<div class="row"><input id="gk" type="password" placeholder="Вставь ключ (начинается на AIza)" autocomplete="off"><button id="gks">Сохранить</button></div>
+<div class="quick"><button id="llmtest">Проверить ИИ</button></div>
+<p class="sub">Город для погоды по умолчанию.</p>
+<div class="row"><input id="city" placeholder="Например: Киев"><button id="cs">Сохранить</button></div>
+<script>
+(function () {
+  var qs = new URLSearchParams(location.search);
+  var key = qs.get('k'), device = null;
+  try {
+    if (key) { localStorage.setItem('kasper_key', key); history.replaceState(null, '', location.pathname); }
+    else key = localStorage.getItem('kasper_key');
+    device = localStorage.getItem('kasper_dev');
+    if (!device) { device = 'web-' + Math.random().toString(36).slice(2, 8); localStorage.setItem('kasper_dev', device); }
+  } catch (e) { device = device || 'web'; }
+
+  var log = document.getElementById('log'), st = document.getElementById('status');
+  function add(text, cls) {
+    var d = document.createElement('div'); d.className = 'msg ' + cls; d.textContent = text;
+    log.prepend(d);
+  }
+  function say(text) {
+    try {
+      var u = new SpeechSynthesisUtterance(text); u.lang = 'ru-RU';
+      var v = speechSynthesis.getVoices().filter(function (v) { return (v.lang || '').indexOf('ru') === 0; })[0];
+      if (v) u.voice = v;
+      speechSynthesis.speak(u);
+    } catch (e) {}
+  }
+  function api(path, opts) {
+    opts = opts || {}; opts.headers = Object.assign({'X-Kasper-Key': key || ''}, opts.headers || {});
+    return fetch(path, opts).then(function (r) {
+      if (r.status === 401) throw new Error('key');
+      return r.json();
+    });
+  }
+  function ask(text) {
+    if (!text) return;
+    add('Ты: ' + text, 'me');
+    api('/api/ask', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                     body: JSON.stringify({text: text, device: device})})
+      .then(function (j) { add('Каспер: ' + j.say, 'k'); say(j.say); })
+      .catch(function (e) {
+        var m = e.message === 'key' ? 'Неверный ключ. Открой полную ссылку из команды kasper status.'
+                                    : 'Нет связи с сервером Каспера.';
+        add(m, 'err'); say(m);
+      });
+  }
+  document.getElementById('go').onclick = function () {
+    var q = document.getElementById('q'); ask(q.value.trim()); q.value = '';
+  };
+  document.getElementById('q').onkeydown = function (e) { if (e.key === 'Enter') document.getElementById('go').click(); };
+  Array.prototype.forEach.call(document.querySelectorAll('.quick button'), function (b) {
+    b.onclick = function () { ask(b.getAttribute('data-q')); };
+  });
+  var polling = false, seen = {};
+  function poll() {
+    if (polling) return;
+    polling = true;
+    api('/api/reminders/due?device=' + encodeURIComponent(device)).then(function (j) {
+      polling = false;
+      st.textContent = 'Связь с Каспером есть ✅';
+      var ids = [];
+      (j.items || []).forEach(function (it) {
+        if (seen[it.id]) return;
+        seen[it.id] = 1; add('⏰ ' + it.say, 'k'); say(it.say); ids.push(it.id);
+      });
+      if (ids.length) api('/api/reminders/ack', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                                                  body: JSON.stringify({device: device, ids: ids})});
+    }).catch(function (e) {
+      polling = false;
+      st.textContent = e.message === 'key' ? 'Неверный ключ ❌' : 'Нет связи с сервером ❌';
+    });
+  }
+  function post(path, data) {
+    return api(path, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data)});
+  }
+  document.getElementById('gks').onclick = function () {
+    var v = document.getElementById('gk').value.trim();
+    if (!v) return;
+    post('/api/config', {gemini_api_key: v}).then(function () {
+      document.getElementById('gk').value = '';
+      add('Ключ ИИ сохранён ✅ Нажми «Проверить ИИ».', 'k');
+    }).catch(function () { add('Не удалось сохранить ключ.', 'err'); });
+  };
+  document.getElementById('cs').onclick = function () {
+    var v = document.getElementById('city').value.trim();
+    if (!v) return;
+    post('/api/config', {city: v}).then(function () { add('Город сохранён: ' + v + ' ✅', 'k'); });
+  };
+  document.getElementById('llmtest').onclick = function () {
+    add('Проверяю ИИ…', 'me');
+    post('/api/llm_test', {}).then(function (j) {
+      if (j.ok) { add('ИИ работает ✅ ' + j.say, 'k'); say(j.say); }
+      else { add('ИИ не ответил ❌ ' + j.error, 'err'); }
+    }).catch(function () { add('Нет связи с сервером.', 'err'); });
+  };
+  api('/api/health').then(function (j) { if (j.city) document.getElementById('city').placeholder = 'Сейчас: ' + j.city; });
+  poll(); setInterval(poll, 15000);
+})();
+</script>
+</body>
+</html>

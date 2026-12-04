@@ -188,7 +188,7 @@ class KasperService : Service(), RecognitionListener {
             setStatus("Слушаю команду…")
             startRecognizer(null, 10000)
         }
-        if (prompt != null) speakNow(prompt, go) else { stopRecognizer(); beep(); main.postDelayed(go, 250) }
+        if (prompt != null) speakNow(prompt, next = go) else { stopRecognizer(); beep(); main.postDelayed(go, 250) }
     }
 
     private fun field(json: String?, name: String): String =
@@ -327,11 +327,11 @@ class KasperService : Service(), RecognitionListener {
         }
     }
 
-    private fun speakNow(text: String, next: (() -> Unit)? = null, tries: Int = 0) {
+    private fun speakNow(text: String, tries: Int = 0, next: (() -> Unit)? = null) {
         stopRecognizer()
         mode = Mode.SPEAKING
         if (!ttsInitDone && tries < 20) {
-            main.postDelayed({ speakNow(text, next, tries + 1) }, 250)
+            main.postDelayed({ speakNow(text, tries + 1, next) }, 250)
             return
         }
         val t = tts

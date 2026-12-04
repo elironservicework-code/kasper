@@ -1,4 +1,6 @@
 server.py
 services.py
+brain.py
+lang_uk.py
 page.html
 update.sh

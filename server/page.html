@@ -43,6 +43,8 @@
 <p class="sub">Ключ бесплатного ИИ (Gemini) — для свободного разговора.</p>
 <div class="row"><input id="gk" type="password" placeholder="Вставь ключ (начинается на AIza)" autocomplete="off"><button id="gks">Сохранить</button></div>
 <div class="quick"><button id="llmtest">Проверить ИИ</button></div>
+<p class="sub">Подключить компьютер: введи 6 цифр, которые показывает Каспер на ПК.</p>
+<div class="row"><input id="pcode" inputmode="numeric" maxlength="6" placeholder="Код с компьютера"><button id="pbtn">Подключить</button></div>
 <p class="sub">Город для погоды по умолчанию.</p>
 <div class="row"><input id="city" placeholder="Например: Киев"><button id="cs">Сохранить</button></div>
 <script>
@@ -135,6 +137,14 @@
     post('/api/llm_test', {}).then(function (j) {
       if (j.ok) { add('ИИ работает ✅ ' + j.say, 'k'); say(j.say); }
       else { add('ИИ не ответил ❌ ' + j.error, 'err'); }
+    }).catch(function () { add('Нет связи с сервером.', 'err'); });
+  };
+  document.getElementById('pbtn').onclick = function () {
+    var c = document.getElementById('pcode').value.trim();
+    if (!c) return;
+    post('/api/pair/approve', {code: c}).then(function (j) {
+      if (j.ok) { add('Компьютер «' + j.name + '» подключён ✅', 'k'); document.getElementById('pcode').value = ''; }
+      else { add('Не получилось: ' + j.error, 'err'); }
     }).catch(function () { add('Нет связи с сервером.', 'err'); });
   };
   api('/api/health').then(function (j) { if (j.city) document.getElementById('city').placeholder = 'Сейчас: ' + j.city; });

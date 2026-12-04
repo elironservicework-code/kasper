@@ -23,8 +23,9 @@ from brain import Brain          # noqa: E402
 from storage import Storage      # noqa: E402
 import config as kcfg            # noqa: E402
 from rutext import normalize     # noqa: E402
+import lang_uk                   # noqa: E402
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 ALLOWED_NETS = [ipaddress.ip_network(n) for n in (
     "127.0.0.0/8", "::1/128", "100.64.0.0/10", "fd7a:115c:a1e0::/48")]
 MAX_BODY = 16 * 1024
@@ -100,7 +101,12 @@ class Handler(BaseHTTPRequestHandler):
                                     "llm_error": self.server.brain.llm.last_error})
         if u.path == "/api/reminders/due":
             device = (qs.get("device", ["unknown"])[0])[:40]
-            return self._send(200, {"items": self.server.brain.due_reminders(device)})
+            items = self.server.brain.due_reminders(device)
+            for it in items:
+                it["lang"] = "uk" if lang_uk.looks_ukrainian(it.get("text")) else "ru"
+                if it["lang"] == "uk":
+                    it["say"] = lang_uk.to_uk(it["say"])
+            return self._send(200, {"items": items})
         if u.path == "/api/pair/poll":
             code = qs.get("code", [""])[0]
             p = self.server.pairs.get(code)
@@ -125,6 +131,7 @@ class Handler(BaseHTTPRequestHandler):
         device = str(body.get("device") or "unknown")[:40]
         if u.path == "/api/ask":
             text = str(body.get("text") or "")[:1000]
+            lang = "uk" if body.get("lang") == "uk" else "ru"
             # Если «Каспер» одновременно услышали телефон и компьютер — отвечает только один.
             norm = normalize(text).replace("каспер", "").strip()
             now = time.time()
@@ -137,11 +144,14 @@ class Handler(BaseHTTPRequestHandler):
                                         "expect_reply": False, "action": None})
             recent[norm] = (device, now)
             try:
-                res = self.server.brain.handle(text, device)
+                res = self.server.brain.handle(text, device, lang)
             except Exception:
                 logging.getLogger("kasper").exception("ошибка обработки")
                 res = {"say": "Что-то пошло не так. Попробуй ещё раз.", "intent": "error",
                        "expect_reply": False, "action": None}
+            if lang == "uk":
+                res["say"] = lang_uk.to_uk(res["say"])
+            res["lang"] = lang
             return self._send(200, res)
         if u.path == "/api/pair/start":
             pairs = self.server.pairs

@@ -9,7 +9,9 @@ import ipaddress
 import json
 import logging
 import os
+import secrets
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from logging.handlers import RotatingFileHandler
 from urllib.parse import parse_qs, urlparse
@@ -20,11 +22,15 @@ sys.path.insert(0, BASE)
 from brain import Brain          # noqa: E402
 from storage import Storage      # noqa: E402
 import config as kcfg            # noqa: E402
+from rutext import normalize     # noqa: E402
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 ALLOWED_NETS = [ipaddress.ip_network(n) for n in (
     "127.0.0.0/8", "::1/128", "100.64.0.0/10", "fd7a:115c:a1e0::/48")]
 MAX_BODY = 16 * 1024
+NO_KEY_GET = ("/", "/index.html", "/api/pair/poll")
+NO_KEY_POST = ("/api/pair/start",)
+PAIR_TTL = 300
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -80,7 +86,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # --- маршруты ---
     def do_GET(self):
-        g = self._guard(need_key=not urlparse(self.path).path in ("/", "/index.html"))
+        g = self._guard(need_key=urlparse(self.path).path not in NO_KEY_GET)
         if not g:
             return
         u, qs = g
@@ -95,13 +101,23 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/reminders/due":
             device = (qs.get("device", ["unknown"])[0])[:40]
             return self._send(200, {"items": self.server.brain.due_reminders(device)})
+        if u.path == "/api/pair/poll":
+            code = qs.get("code", [""])[0]
+            p = self.server.pairs.get(code)
+            if not p or time.time() - p["ts"] > PAIR_TTL:
+                self.server.pairs.pop(code, None)
+                return self._send(200, {"status": "expired"})
+            if p["approved"]:
+                self.server.pairs.pop(code, None)
+                return self._send(200, {"status": "approved", "key": kcfg.key()})
+            return self._send(200, {"status": "pending"})
         if u.path == "/api/notes":
             rows = self.server.store.last_notes(20)
             return self._send(200, {"items": [{"id": i, "ts": ts, "text": t} for i, ts, t in rows]})
         self._send(404, {"error": "not found"})
 
     def do_POST(self):
-        g = self._guard()
+        g = self._guard(need_key=urlparse(self.path).path not in NO_KEY_POST)
         if not g:
             return
         u, _ = g
@@ -109,6 +125,17 @@ class Handler(BaseHTTPRequestHandler):
         device = str(body.get("device") or "unknown")[:40]
         if u.path == "/api/ask":
             text = str(body.get("text") or "")[:1000]
+            # Если «Каспер» одновременно услышали телефон и компьютер — отвечает только один.
+            norm = normalize(text).replace("каспер", "").strip()
+            now = time.time()
+            recent = self.server.recent
+            for k in [k for k, v in recent.items() if now - v[1] > 10]:
+                recent.pop(k, None)
+            prev = recent.get(norm)
+            if norm and prev and prev[0] != device and now - prev[1] < 4:
+                return self._send(200, {"say": "", "intent": "duplicate", "silent": True,
+                                        "expect_reply": False, "action": None})
+            recent[norm] = (device, now)
             try:
                 res = self.server.brain.handle(text, device)
             except Exception:
@@ -116,6 +143,24 @@ class Handler(BaseHTTPRequestHandler):
                 res = {"say": "Что-то пошло не так. Попробуй ещё раз.", "intent": "error",
                        "expect_reply": False, "action": None}
             return self._send(200, res)
+        if u.path == "/api/pair/start":
+            pairs = self.server.pairs
+            for c in [c for c, p in pairs.items() if time.time() - p["ts"] > PAIR_TTL]:
+                pairs.pop(c, None)
+            if len(pairs) >= 5:
+                return self._send(429, {"error": "Слишком много запросов"})
+            code = f"{secrets.randbelow(10 ** 6):06d}"
+            pairs[code] = {"ts": time.time(), "approved": False,
+                           "name": str(body.get("name") or "компьютер")[:40]}
+            return self._send(200, {"code": code})
+        if u.path == "/api/pair/approve":
+            code = str(body.get("code") or "").strip()
+            p = self.server.pairs.get(code)
+            if not p or time.time() - p["ts"] > PAIR_TTL:
+                return self._send(200, {"ok": False, "error": "Код не найден или устарел"})
+            p["approved"] = True
+            logging.getLogger("kasper").info("подключено устройство %s", p["name"])
+            return self._send(200, {"ok": True, "name": p["name"]})
         if u.path == "/api/config":
             cfg = dict(kcfg.get())
             changed = []
@@ -155,6 +200,8 @@ def main():
     srv.daemon_threads = True
     srv.store = store
     srv.brain = Brain(store, kcfg.get)
+    srv.pairs = {}
+    srv.recent = {}
     logging.getLogger("kasper").info("Каспер %s запущен на порту %s", VERSION, cfg.get("port"))
     srv.serve_forever()
 

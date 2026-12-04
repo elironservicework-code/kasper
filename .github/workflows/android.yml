@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: android
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -24,18 +28,27 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Russian speech model (Vosk small)
+      - name: Speech models (Vosk ru+uk, voices Ruslan + Mykyta) and sherpa-onnx
         run: |
-          cd android/app/src/main
-          mkdir -p assets
-          curl -fsSL -o model.zip https://alphacephei.com/vosk/models/vosk-model-small-ru-0.22.zip
-          unzip -q model.zip
-          rm -rf assets/model-ru
-          mv vosk-model-small-ru-0.22 assets/model-ru
-          rm model.zip
-          echo "small-ru-0.22" > assets/model-ru/uuid
-          find assets/model-ru -maxdepth 2 | sort
-          if grep -q "^каспер " assets/model-ru/graph/words.txt 2>/dev/null; then echo "WAKE WORD IN VOCAB: yes"; else echo "WAKE WORD IN VOCAB: no (full recognition mode)"; fi
+          set -e
+          M=android/app/src/main/assets/models
+          rm -rf $M && mkdir -p $M
+          curl -fsSL -o vru.zip https://alphacephei.com/vosk/models/vosk-model-small-ru-0.22.zip
+          unzip -q vru.zip && mv vosk-model-small-ru-0.22 $M/vosk-ru
+          curl -fsSL -o vuk.zip https://alphacephei.com/vosk/models/vosk-model-small-uk-v3-small.zip
+          unzip -q vuk.zip && mv vosk-model-small-uk-v3-small $M/vosk-uk
+          B=https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models
+          curl -fsSL -o tru.tar.bz2 $B/vits-piper-ru_RU-ruslan-medium.tar.bz2
+          tar xjf tru.tar.bz2 && mv vits-piper-ru_RU-ruslan-medium $M/voice-ru
+          curl -fsSL -o tuk.tar.bz2 $B/vits-piper-uk_UA-ukrainian_tts-medium.tar.bz2
+          tar xjf tuk.tar.bz2 && mv vits-piper-uk_UA-ukrainian_tts-medium $M/voice-uk
+          rm -f $M/voice-*/MODEL_CARD
+          du -sh $M/*
+          mkdir -p android/app/libs
+          curl -fsSL -o android/app/libs/sherpa-onnx.aar https://huggingface.co/csukuangfj/sherpa-onnx-libs/resolve/main/android/aar/sherpa-onnx-1.12.14.aar
+          mkdir -p aarx && cd aarx && unzip -q ../android/app/libs/sherpa-onnx.aar && unzip -l classes.jar | grep -i "tts" | head -20
+          javap -cp classes.jar com.k2fsa.sherpa.onnx.OfflineTts com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig com.k2fsa.sherpa.onnx.OfflineTtsModelConfig com.k2fsa.sherpa.onnx.GeneratedAudio || true
+          ls jni/* || true
 
       - name: Signing key (optional)
         env:

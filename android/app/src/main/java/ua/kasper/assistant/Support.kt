@@ -57,8 +57,8 @@ class Api(private val base: String, private val key: String) {
         }
     }
 
-    fun ask(text: String, device: String): JSONObject =
-        request("POST", "/api/ask", JSONObject().put("text", text).put("device", device))
+    fun ask(text: String, device: String, lang: String = "ru"): JSONObject =
+        request("POST", "/api/ask", JSONObject().put("text", text).put("device", device).put("lang", lang))
 
     fun due(device: String): JSONArray =
         request("GET", "/api/reminders/due?device=" + URLEncoder.encode(device, "UTF-8"), null)
@@ -125,7 +125,7 @@ object Wol {
 
 /** Распаковка русской модели распознавания речи из приложения в память телефона. */
 object ModelInstaller {
-    private const val ASSET = "model-ru"
+    private const val ASSET = "models"
 
     fun ensure(ctx: Context): File {
         val dir = File(ctx.filesDir, ASSET)

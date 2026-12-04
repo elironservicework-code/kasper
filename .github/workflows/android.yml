@@ -1,0 +1,63 @@
+name: Android app
+
+on:
+  push:
+    branches: [main]
+    paths: ['android/**', '.github/workflows/android.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Russian speech model (Vosk small)
+        run: |
+          cd android/app/src/main
+          mkdir -p assets
+          curl -fsSL -o model.zip https://alphacephei.com/vosk/models/vosk-model-small-ru-0.22.zip
+          unzip -q model.zip
+          rm -rf assets/model-ru
+          mv vosk-model-small-ru-0.22 assets/model-ru
+          rm model.zip
+          echo "small-ru-0.22" > assets/model-ru/uuid
+          find assets/model-ru -maxdepth 2 | sort
+          if grep -q "^каспер " assets/model-ru/graph/words.txt 2>/dev/null; then echo "WAKE WORD IN VOCAB: yes"; else echo "WAKE WORD IN VOCAB: no (full recognition mode)"; fi
+
+      - name: Signing key (optional)
+        env:
+          KS_B64: ${{ secrets.KS_B64 }}
+        run: |
+          if [ -n "$KS_B64" ]; then echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/kasper.keystore"; echo "KS_FILE=$RUNNER_TEMP/kasper.keystore" >> "$GITHUB_ENV"; fi
+
+      - name: Build APK
+        working-directory: android
+        env:
+          KS_PASS: ${{ secrets.KS_PASS }}
+        run: gradle assembleRelease --no-daemon --stacktrace
+
+      - name: Prepare file
+        run: cp android/app/build/outputs/apk/release/app-release.apk kasper.apk
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: android-latest
+          name: Каспер для Android
+          make_latest: true
+          files: kasper.apk
+          body: |
+            Скачать на телефон: https://github.com/${{ github.repository }}/releases/download/android-latest/kasper.apk
+            Сборка №${{ github.run_number }}

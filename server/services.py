@@ -36,8 +36,8 @@ def _clean(s):
 
 
 # ---------------- поиск ----------------
-def ddg_search(query, k=5):
-    page = _post("https://html.duckduckgo.com/html/", {"q": query, "kl": "ru-ru"})
+def ddg_search(query, k=5, lang="ru"):
+    page = _post("https://html.duckduckgo.com/html/", {"q": query, "kl": "ua-uk" if lang == "uk" else "ru-ru"})
     titles = re.findall(r'class="result__a"[^>]*>(.*?)</a>', page, re.S)
     snippets = re.findall(r'class="result__snippet"[^>]*>(.*?)</(?:a|div|td)>', page, re.S)
     out = []
@@ -50,28 +50,29 @@ def ddg_search(query, k=5):
     return out
 
 
-def wiki_summary(query):
+def wiki_summary(query, lang="ru"):
     q = urllib.parse.quote(query)
+    host = "uk" if lang == "uk" else "ru"
     data = json.loads(_get(
-        "https://ru.wikipedia.org/w/api.php?action=query&list=search&format=json"
+        f"https://{host}.wikipedia.org/w/api.php?action=query&list=search&format=json"
         f"&utf8=1&srlimit=1&srsearch={q}"))
     hits = data.get("query", {}).get("search", [])
     if not hits:
         return None
     title = hits[0]["title"]
     summ = json.loads(_get(
-        "https://ru.wikipedia.org/api/rest_v1/page/summary/" + urllib.parse.quote(title)))
+        f"https://{host}.wikipedia.org/api/rest_v1/page/summary/" + urllib.parse.quote(title)))
     text = summ.get("extract") or ""
     return {"title": title, "snippet": text} if text else None
 
 
-def search(query, prefer_wiki=False):
+def search(query, prefer_wiki=False, lang="ru"):
     """Возвращает список результатов (может быть пустым). Не бросает ошибок."""
     results = []
     order = (wiki_summary, ddg_search) if prefer_wiki else (ddg_search, wiki_summary)
     for fn in order:
         try:
-            r = fn(query)
+            r = fn(query, lang=lang)
         except Exception:
             r = None
         if r:
@@ -98,7 +99,7 @@ def _deg(x):
     return "0" if x == 0 else (f"плюс {x}" if x > 0 else f"минус {-x}")
 
 
-def _geocode(city):
+def _geocode(city, lang="ru"):
     w = city.strip()
     cands = [w]
     if len(w) > 3 and w[-1] in "еиу":
@@ -108,7 +109,7 @@ def _geocode(city):
         q = urllib.parse.quote(c)
         try:
             data = json.loads(_get(
-                "https://geocoding-api.open-meteo.com/v1/search?count=1&language=ru&name=" + q))
+                f"https://geocoding-api.open-meteo.com/v1/search?count=1&language={lang}&name=" + q))
         except Exception:
             continue
         res = data.get("results") or []
@@ -117,8 +118,8 @@ def _geocode(city):
     return None
 
 
-def weather(city, tomorrow=False):
-    place = _geocode(city)
+def weather(city, tomorrow=False, lang="ru"):
+    place = _geocode(city, lang)
     if not place:
         return f"Не нашёл город {city}."
     url = ("https://api.open-meteo.com/v1/forecast?"
@@ -148,7 +149,7 @@ def weather(city, tomorrow=False):
 # ---------------- бесплатный ИИ ----------------
 SYSTEM_PROMPT = (
     "Ты — Каспер, личный голосовой ассистент. Характер: спокойный, умный, дружелюбный. "
-    "Всегда отвечай по-русски, коротко: 1–3 предложения, потому что ответ будет озвучен. "
+    "Отвечай на том языке, на котором к тебе обратились (русский или украинский), коротко: 1–3 предложения, потому что ответ будет озвучен. "
     "Не используй списки, звёздочки, решётки и другую разметку. Не выдумывай факты: "
     "если не знаешь — так и скажи. Не притворяйся персонажем фильмов."
 )
@@ -166,7 +167,9 @@ class Gemini:
     def available(self, cfg):
         return bool(cfg.get("gemini_api_key")) and time.time() >= self.cool_until
 
-    def ask(self, cfg, history, prompt):
+    def ask(self, cfg, history, prompt, lang="ru"):
+        if lang == "uk":
+            prompt = prompt + "\n(Відповідай українською.)"
         if not cfg.get("gemini_api_key"):
             raise LLMBusy("no key")
         if time.time() < self.cool_until:

@@ -290,7 +290,7 @@ class KasperService : Service() {
     /** prompt = что сказать перед слушанием; null — только короткий сигнал. */
     private fun startCommand(prompt: String?) {
         if (!running) return
-        val go = {
+        val go: () -> Unit = {
             mode = Mode.COMMAND
             needReset = true
             listening = true

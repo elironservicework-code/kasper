@@ -30,7 +30,13 @@ sys.path.insert(0, BASE_DIR)
 import actions  # noqa: E402
 
 WAKE_RE = re.compile(r"касп[еэи]р\S*")
-YES = {"да", "ага", "конечно", "давай", "подтверждаю", "выполняй", "угу", "да да", "делай"}
+YES = {"да", "ага", "конечно", "давай", "подтверждаю", "выполняй", "угу", "да да", "делай",
+       "так", "звісно", "авжеж", "підтверджую", "виконуй", "так так"}
+
+
+def is_yes(text):
+    t = text.strip().lower()
+    return t in YES or t.startswith("да") or t.startswith("так")
 
 
 # ------------------------------------------------------------------ настройки
@@ -79,8 +85,8 @@ class Server:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read().decode("utf-8"))
 
-    def ask(self, text):
-        return self._req("POST", "/api/ask", {"text": text, "device": DEVICE})
+    def ask(self, text, lang="ru"):
+        return self._req("POST", "/api/ask", {"text": text, "device": DEVICE, "lang": lang})
 
     def due(self):
         return self._req("GET", "/api/reminders/due?device=" + DEVICE, timeout=10).get("items", [])
@@ -108,15 +114,31 @@ def normalize_base(addr):
 
 # ------------------------------------------------------------------ голос (Ирина)
 class Voice:
+    """Голоса: русский — Руслан, украинский — Микита."""
+    VOICES = (("ru", "voice-ru", None), ("uk", "voice-uk", "mykyta"))
+
     def __init__(self):
-        self.tts = None
+        self.tts, self.sid = {}, {}
         self.lock = threading.Lock()
         try:
             import glob
             import sherpa_onnx
-            d = os.path.join(BASE_DIR, "models", "voice")
-            onnx = (glob.glob(os.path.join(d, "*.onnx")) or [None])[0]
-            if onnx:
+        except Exception:
+            log.exception("sherpa_onnx не загрузился")
+            return
+        for lang, folder, speaker in self.VOICES:
+            try:
+                d = os.path.join(BASE_DIR, "models", folder)
+                onnx = (glob.glob(os.path.join(d, "*.onnx")) or [None])[0]
+                if not onnx:
+                    continue
+                sid = 0
+                if speaker:
+                    try:
+                        with open(onnx + ".json", encoding="utf-8") as f:
+                            sid = json.load(f).get("speaker_id_map", {}).get(speaker, 0)
+                    except Exception:
+                        pass
                 cfg = sherpa_onnx.OfflineTtsConfig(
                     model=sherpa_onnx.OfflineTtsModelConfig(
                         vits=sherpa_onnx.OfflineTtsVitsModelConfig(
@@ -124,15 +146,18 @@ class Voice:
                             data_dir=os.path.join(d, "espeak-ng-data")),
                         provider="cpu", num_threads=2, debug=False),
                     max_num_sentences=2)
-                self.tts = sherpa_onnx.OfflineTts(cfg)
-        except Exception:
-            log.exception("голос Ирина не загрузился")
+                self.tts[lang] = sherpa_onnx.OfflineTts(cfg)
+                self.sid[lang] = sid
+            except Exception:
+                log.exception("голос %s не загрузился", lang)
 
-    def synth(self, text):
-        a = self.tts.generate(text, sid=0, speed=1.0)
+    def synth(self, text, lang="ru"):
+        if lang not in self.tts:
+            lang = "ru"
+        a = self.tts[lang].generate(text, sid=self.sid.get(lang, 0), speed=1.0)
         return a.samples, a.sample_rate
 
-    def say(self, text):
+    def say(self, text, lang="ru"):
         if not text:
             return
         with self.lock:
@@ -140,7 +165,7 @@ class Voice:
                 if self.tts:
                     import numpy as np
                     import sounddevice as sd
-                    samples, sr = self.synth(text)
+                    samples, sr = self.synth(text, lang)
                     sd.play(np.asarray(samples, dtype=np.float32), sr)
                     sd.wait()
                     return
@@ -175,13 +200,20 @@ class Kasper:
         self.speaking = threading.Event()
         self.audio_q = queue.Queue()
         self.running = True
+        self.lang = "ru"            # язык последней фразы
+
+    def tr(self, text):
+        return actions.say_uk(text) if self.lang == "uk" else text
 
     # ---------- речь
-    def say(self, text):
+    def say(self, text, lang=None, translate=True):
+        lang = lang or self.lang
+        if translate and lang == "uk":
+            text = actions.say_uk(text)
         self.ui.show(f"Каспер: {text}")
         self.speaking.set()
         try:
-            self.voice.say(text)
+            self.voice.say(text, lang)
         finally:
             time.sleep(0.2)
             with self.audio_q.mutex:
@@ -201,40 +233,67 @@ class Kasper:
             import sounddevice as sd
             import vosk
             vosk.SetLogLevel(-1)
-            model = vosk.Model(os.path.join(BASE_DIR, "models", "vosk-ru"))
+            models = {}
+            for lang in ("ru", "uk"):
+                p = os.path.join(BASE_DIR, "models", "vosk-" + lang)
+                if os.path.isdir(p):
+                    models[lang] = vosk.Model(p)
         except Exception as e:
             log.exception("распознавание не загрузилось")
             self.ui.status(f"Не загрузилось распознавание речи: {e}")
             return
-        rec = vosk.KaldiRecognizer(model, 16000)
+        recs = {}
+        for lang, m in models.items():
+            r = vosk.KaldiRecognizer(m, 16000)
+            r.SetWords(True)
+            recs[lang] = r
 
         def cb(indata, frames, t, status):
             if not self.speaking.is_set() and not self.muted:
                 self.audio_q.put(bytes(indata))
+
+        def score(res):
+            words = res.get("result") or []
+            if not words:
+                return 0.0
+            return sum(w.get("conf", 0) for w in words) / len(words)
 
         while self.running:
             try:
                 with sd.RawInputStream(samplerate=16000, blocksize=4000, dtype="int16",
                                        channels=1, callback=cb):
                     self.ui.status("Жду слово «Каспер»")
-                    self.say("Каспер на связи.")
+                    self.say("Каспер на связи.", "ru")
                     while self.running:
                         try:
                             data = self.audio_q.get(timeout=0.5)
                         except queue.Empty:
                             data = None
                         if self.mode in ("command", "confirm") and time.time() > self.cmd_deadline:
-                            rec.Reset()
+                            for r in recs.values():
+                                r.Reset()
                             self.on_timeout()
                             continue
                         if data is None:
                             continue
-                        if rec.AcceptWaveform(data):
-                            text = json.loads(rec.Result()).get("text", "").strip()
-                            if text:
-                                self.on_text(text)
-                                rec.Reset()
-            except Exception as e:
+                        done = [lang for lang, r in recs.items() if r.AcceptWaveform(data)]
+                        if not done:
+                            continue
+                        # Одна фраза закончилась — сравниваем, на каком языке она понятнее
+                        results = {}
+                        for lang, r in recs.items():
+                            raw = r.Result() if lang in done else r.FinalResult()
+                            results[lang] = json.loads(raw)
+                            r.Reset()
+                        best, best_score = None, -1.0
+                        for lang, res in results.items():
+                            sc = score(res) + (0.03 if lang == self.lang else 0)
+                            if res.get("text", "").strip() and sc > best_score:
+                                best, best_score = lang, sc
+                        if best:
+                            texts = {k: v.get("text", "").strip() for k, v in results.items()}
+                            self.on_text(texts[best], best, texts)
+            except Exception:
                 log.exception("микрофон")
                 self.ui.status("Нет доступа к микрофону. Проверь: Параметры → Конфиденциальность → Микрофон.")
                 time.sleep(10)
@@ -258,28 +317,37 @@ class Kasper:
         self.cmd_deadline = time.time() + 10
         self.ui.status("Слушаю команду…")
 
-    def on_text(self, text):
+    def on_text(self, text, lang="ru", all_texts=None):
         if self.mode == "wake":
             m = WAKE_RE.search(text)
             if not m:
-                return
-            rest = text[m.end():].strip()
+                # слово «Каспер» могло распознаться только моделью другого языка
+                if not any(WAKE_RE.search(t or "") for t in (all_texts or {}).values()):
+                    return
+                rest = text.split(" ", 1)[1] if " " in text else ""
+            else:
+                rest = text[m.end():].strip()
+            self.lang = lang
             if len(rest) >= 2:
-                self.handle(rest)
+                self.handle(rest, True, lang)
             else:
                 self.start_command("Слушаю")
         elif self.mode == "command":
-            self.handle(text)
+            self.lang = lang
+            self.handle(text, True, lang)
         elif self.mode == "confirm":
             self.handle_confirm(text)
 
     # ---------- обработка
-    def handle(self, text, voice=True):
+    def handle(self, text, voice=True, lang=None):
+        if lang is None:
+            lang = "uk" if re.search(r"[іїєґ]", text.lower()) else "ru"
+        self.lang = lang
         self.mode = "busy"
         self.ui.show(f"Ты: {text}")
         self.ui.status("Думаю…")
         try:
-            p = actions.plan(text, self.last_undo)
+            p = actions.plan(text, self.last_undo, lang)
         except Exception:
             log.exception("разбор команды")
             p = None
@@ -290,7 +358,7 @@ class Kasper:
             self.reply("Я ещё не подключён к серверу. Открой окно Каспера и подключи его.", voice)
             return
         try:
-            r = self.server.ask(text)
+            r = self.server.ask(text, lang)
         except urllib.error.HTTPError as e:
             self.reply("Сервер не принял ключ. Подключи компьютер заново." if e.code == 401
                        else "Сервер ответил ошибкой.", voice)
@@ -306,11 +374,13 @@ class Kasper:
             self.mode = "wake"
             self.ui.status("Жду слово «Каспер»")
             return
-        self.reply(r.get("say", "Готово."), voice, expect=r.get("expect_reply"))
+        self.reply(r.get("say", "Готово."), voice, expect=r.get("expect_reply"), translate=False)
 
-    def reply(self, text, voice=True, expect=False):
+    def reply(self, text, voice=True, expect=False, translate=True):
+        if translate:
+            text = self.tr(text)
         if voice:
-            self.say(text)
+            self.say(text, translate=False)
         else:
             self.ui.show(f"Каспер: {text}")
         if expect and voice:
@@ -334,11 +404,10 @@ class Kasper:
             self.say(p.confirm + " Скажи «да» или «нет».")
             self.start_command(None, mode="confirm")
         else:
-            self.ui.ask_yes_no(p.confirm, lambda ok: self.after_confirm(ok, voice=False))
+            self.ui.ask_yes_no(self.tr(p.confirm), lambda ok: self.after_confirm(ok, voice=False))
 
     def handle_confirm(self, text):
-        ok = text.strip().lower() in YES or text.strip().lower().startswith("да")
-        self.after_confirm(ok, voice=True)
+        self.after_confirm(is_yes(text), voice=True)
 
     def after_confirm(self, ok, voice):
         p, self.pending = self.pending, None
@@ -350,7 +419,7 @@ class Kasper:
             self.ui.status("Подтверди кнопкой на экране")
             if voice:
                 self.say("Подтверди кнопкой на экране.")
-            if not self.ui.confirm_button(p.confirm):
+            if not self.ui.confirm_button(self.tr(p.confirm)):
                 self.reply("Отменено.", voice)
                 return
         try:
@@ -375,7 +444,7 @@ class Kasper:
                     for i in items:
                         self.ui.notify(i["say"])
                         if self.mode == "wake":
-                            self.say(i["say"])
+                            self.say(i["say"], i.get("lang", "ru"), translate=False)
             except Exception:
                 pass
 
@@ -598,16 +667,20 @@ def selftest():
     try:
         import vosk
         vosk.Model(os.path.join(BASE_DIR, "models", "vosk-ru"))
+        vosk.Model(os.path.join(BASE_DIR, "models", "vosk-uk"))
         v = Voice()
-        assert v.tts is not None, "голос не загружен"
-        samples, sr = v.synth("Проверка связи.")
-        assert len(samples) > 1000, "пустой звук"
+        assert "ru" in v.tts and "uk" in v.tts, f"голоса не загружены: {list(v.tts)}"
+        samples, sr = v.synth("Проверка связи.", "ru")
+        assert len(samples) > 1000, "пустой звук ru"
+        s2, _ = v.synth("Перевірка звʼязку.", "uk")
+        assert len(s2) > 1000, "пустой звук uk"
         import sounddevice  # noqa
         import pystray  # noqa
         import send2trash  # noqa
         assert actions.plan("открой ютуб") is not None
+        assert actions.plan("відкрий ютуб", lang="uk") is not None
         with open(out, "w", encoding="utf-8") as f:
-            f.write(f"OK samples={len(samples)} sr={sr}")
+            f.write(f"OK ru={len(samples)} uk={len(s2)} sr={sr} uk_sid={v.sid.get('uk')}")
         return 0
     except Exception as e:
         with open(out, "w", encoding="utf-8") as f:

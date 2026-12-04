@@ -20,7 +20,7 @@ jobs:
           python-version: '3.11'
 
       - name: Python packages
-        run: pip install vosk sounddevice numpy sherpa-onnx pystray pillow send2trash pyinstaller
+        run: pip install vosk sounddevice numpy "sherpa-onnx<2" pystray pillow send2trash pyinstaller
 
       - name: Build Kasper.exe
         run: pyinstaller --noconfirm --windowed --name Kasper --collect-all vosk --collect-all sherpa_onnx --collect-all _sounddevice_data --hidden-import pystray._win32 pc/kasper_pc.py

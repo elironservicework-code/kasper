@@ -1,0 +1,213 @@
+package ua.kasper.assistant
+
+import android.Manifest
+import android.content.ComponentName
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
+import android.text.InputType
+import android.util.TypedValue
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
+import java.util.concurrent.Executors
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var statusView: TextView
+    private lateinit var serverView: TextView
+    private lateinit var dialogView: TextView
+    private lateinit var toggleBtn: Button
+    private lateinit var textInput: EditText
+    private val io = Executors.newSingleThreadExecutor()
+
+    private val scan = registerForActivityResult(ScanContract()) { r ->
+        r.contents?.let { saveLink(it) }
+    }
+
+    private val perms = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { res ->
+        if (res[Manifest.permission.RECORD_AUDIO] == true) startKasper()
+        else toast("Без доступа к микрофону Каспер не услышит тебя.")
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        title = "Каспер"
+        setContentView(buildUi())
+    }
+
+    override fun onResume() {
+        super.onResume()
+        KasperService.statusListener = { s -> runOnUiThread { statusView.text = s; refresh() } }
+        KasperService.replyListener = { q, a -> runOnUiThread { dialogView.text = "Ты: $q\nКаспер: $a" } }
+        refresh()
+    }
+
+    override fun onPause() {
+        KasperService.statusListener = null
+        KasperService.replyListener = null
+        super.onPause()
+    }
+
+    // ------------------------------------------------------------ интерфейс
+    private fun dp(v: Int) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
+
+    private fun buildUi(): ScrollView {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(24))
+        }
+        fun header(t: String) = col.addView(TextView(this).apply {
+            text = t; textSize = 18f; setPadding(0, dp(18), 0, dp(6))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        })
+        fun note(t: String) = TextView(this).apply { text = t; textSize = 14f; alpha = 0.8f }.also { col.addView(it) }
+        fun button(t: String, onClick: () -> Unit) = Button(this).apply {
+            text = t; isAllCaps = false; setOnClickListener { onClick() }
+        }.also { col.addView(it, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)) }
+
+        statusView = TextView(this).apply { textSize = 17f; setPadding(0, dp(4), 0, dp(8)) }
+        col.addView(statusView)
+        toggleBtn = button("Включить Каспера") { toggle() }
+        button("Говорить сейчас (без слова «Каспер»)") { listenNow() }
+        dialogView = TextView(this).apply { textSize = 15f; setPadding(0, dp(8), 0, 0) }
+        col.addView(dialogView)
+
+        header("1. Связь с сервером")
+        serverView = note("")
+        button("Сканировать QR-код сервера") {
+            scan.launch(ScanOptions()
+                .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                .setPrompt("Наведи на QR-код из Termux на Note 8 Pro")
+                .setBeepEnabled(false)
+                .setOrientationLocked(false))
+        }
+        button("Проверить связь") { checkServer() }
+
+        header("2. Чтобы Каспер работал в фоне")
+        note("Нажми обе кнопки по очереди. Во второй включи «Автозапуск», а в «Контроль активности» выбери «Нет ограничений».")
+        button("Разрешить работу без ограничений батареи") { askBattery() }
+        button("Открыть настройки Каспера в телефоне") { openAppSettings() }
+
+        header("3. Тихий режим: написать текстом")
+        textInput = EditText(this).apply {
+            hint = "Например: напомни через 10 минут…"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        }
+        col.addView(textInput, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        button("Отправить (ответ без звука)") { sendText() }
+
+        return ScrollView(this).apply { addView(col) }
+    }
+
+    private fun refresh() {
+        val p = Prefs(this)
+        toggleBtn.text = if (KasperService.running) "Выключить Каспера" else "Включить Каспера"
+        statusView.text = if (KasperService.running) KasperService.status else "Каспер выключен"
+        serverView.text = if (p.base.isBlank()) "Сервер ещё не подключён: отсканируй QR-код."
+                          else "Сервер: ${p.base} ✅"
+    }
+
+    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+
+    // ------------------------------------------------------------ действия
+    private fun toggle() {
+        if (KasperService.running) {
+            Prefs(this).enabled = false
+            stopService(Intent(this, KasperService::class.java))
+            statusView.postDelayed({ refresh() }, 300)
+        } else {
+            val need = mutableListOf(Manifest.permission.RECORD_AUDIO)
+            if (Build.VERSION.SDK_INT >= 33) need += Manifest.permission.POST_NOTIFICATIONS
+            val missing = need.filter {
+                ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+            }
+            if (missing.isEmpty()) startKasper() else perms.launch(missing.toTypedArray())
+        }
+    }
+
+    private fun startKasper() {
+        if (Prefs(this).base.isBlank()) toast("Сначала отсканируй QR-код сервера (раздел 1).")
+        Prefs(this).enabled = true
+        ContextCompat.startForegroundService(this, Intent(this, KasperService::class.java))
+        statusView.postDelayed({ refresh() }, 500)
+    }
+
+    private fun listenNow() {
+        if (!KasperService.running) { toast("Сначала включи Каспера."); return }
+        startService(Intent(this, KasperService::class.java).setAction(KasperService.ACTION_LISTEN))
+    }
+
+    private fun saveLink(link: String) {
+        val parsed = Api.parseLink(link)
+        if (parsed == null) { toast("Это не QR-код Каспера. Попробуй ещё раз."); return }
+        val p = Prefs(this)
+        p.base = parsed.first
+        p.key = parsed.second
+        refresh()
+        checkServer()
+    }
+
+    private fun checkServer() {
+        val api = Api.fromPrefs(this) ?: run { toast("Сначала отсканируй QR-код."); return }
+        serverView.text = "Проверяю связь…"
+        io.execute {
+            val msg = try {
+                api.health(); "Связь с сервером есть ✅"
+            } catch (e: Api.AuthError) {
+                "Сервер не принял ключ ❌ Отсканируй QR-код заново."
+            } catch (e: Exception) {
+                "Нет связи с сервером ❌ Проверь, что Tailscale включён на обоих телефонах."
+            }
+            runOnUiThread { serverView.text = "Сервер: ${Prefs(this).base}\n$msg" }
+        }
+    }
+
+    private fun sendText() {
+        val t = textInput.text.toString().trim()
+        if (t.isEmpty()) return
+        val api = Api.fromPrefs(this) ?: run { toast("Сначала отсканируй QR-код."); return }
+        textInput.setText("")
+        dialogView.text = "Ты: $t\nКаспер: …"
+        io.execute {
+            val a = try { api.ask(t, KasperService.DEVICE).optString("say") }
+                    catch (e: Exception) { Offline.answer(t) ?: "Нет связи с сервером." }
+            runOnUiThread { dialogView.text = "Ты: $t\nКаспер: $a" }
+        }
+    }
+
+    private fun askBattery() {
+        val pm = getSystemService(POWER_SERVICE) as PowerManager
+        if (pm.isIgnoringBatteryOptimizations(packageName)) { toast("Уже разрешено ✅"); return }
+        try {
+            startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:$packageName")))
+        } catch (e: Exception) { openAppSettings() }
+    }
+
+    private fun openAppSettings() {
+        // Сначала пробуем экран автозапуска MIUI/HyperOS, иначе — обычные настройки приложения
+        val miui = Intent().setComponent(ComponentName("com.miui.securitycenter",
+            "com.miui.permcenter.autostart.AutoStartManagementActivity"))
+        try {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+            toast("Включи «Автозапуск» и «Контроль активности → Нет ограничений».")
+        } catch (e: Exception) {
+            try { startActivity(miui) } catch (e2: Exception) { toast("Открой настройки вручную: Приложения → Каспер.") }
+        }
+    }
+}

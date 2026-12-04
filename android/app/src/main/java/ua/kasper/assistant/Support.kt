@@ -1,0 +1,191 @@
+package ua.kasper.assistant
+
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.res.AssetManager
+import android.net.Uri
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.URL
+import java.net.URLEncoder
+import java.util.Calendar
+
+/** Настройки приложения. */
+class Prefs(ctx: Context) {
+    private val sp = ctx.getSharedPreferences("kasper", Context.MODE_PRIVATE)
+    var base: String
+        get() = sp.getString("base", "") ?: ""
+        set(v) = sp.edit().putString("base", v).apply()
+    var key: String
+        get() = sp.getString("key", "") ?: ""
+        set(v) = sp.edit().putString("key", v).apply()
+    var enabled: Boolean
+        get() = sp.getBoolean("enabled", false)
+        set(v) = sp.edit().putBoolean("enabled", v).apply()
+}
+
+/** Связь с мозгом Каспера на телефоне-сервере. */
+class Api(private val base: String, private val key: String) {
+    class AuthError : Exception("auth")
+
+    companion object {
+        fun fromPrefs(ctx: Context): Api? {
+            val p = Prefs(ctx)
+            return if (p.base.isBlank() || p.key.isBlank()) null else Api(p.base, p.key)
+        }
+
+        /** «http://100.x.x.x:8765/?k=КЛЮЧ» → (адрес, ключ) */
+        fun parseLink(link: String): Pair<String, String>? {
+            val u = try { Uri.parse(link.trim()) } catch (e: Exception) { return null }
+            val k = u.getQueryParameter("k") ?: return null
+            val host = u.host ?: return null
+            val port = if (u.port > 0) u.port else 8765
+            return "http://$host:$port" to k
+        }
+    }
+
+    fun ask(text: String, device: String): JSONObject =
+        request("POST", "/api/ask", JSONObject().put("text", text).put("device", device))
+
+    fun due(device: String): JSONArray =
+        request("GET", "/api/reminders/due?device=" + URLEncoder.encode(device, "UTF-8"), null)
+            .optJSONArray("items") ?: JSONArray()
+
+    fun ack(device: String, ids: List<Int>) {
+        request("POST", "/api/reminders/ack", JSONObject().put("device", device).put("ids", JSONArray(ids)))
+    }
+
+    fun health(): JSONObject = request("GET", "/api/health", null)
+
+    private fun request(method: String, path: String, body: JSONObject?): JSONObject {
+        val c = URL(base + path).openConnection() as HttpURLConnection
+        try {
+            c.requestMethod = method
+            c.connectTimeout = 6000
+            c.readTimeout = 30000
+            c.setRequestProperty("X-Kasper-Key", key)
+            if (body != null) {
+                c.doOutput = true
+                c.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                c.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            }
+            val code = c.responseCode
+            if (code == 401) throw AuthError()
+            if (code != 200) throw IOException("HTTP $code")
+            val text = c.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            return JSONObject(text)
+        } finally {
+            c.disconnect()
+        }
+    }
+}
+
+/** Что Каспер может ответить без сервера. */
+object Offline {
+    fun answer(text: String): String? {
+        val t = text.lowercase()
+        if (Regex("который час|сколько (сейчас )?времени|^время$").containsMatchIn(t)) {
+            val c = Calendar.getInstance()
+            return "Сейчас %d:%02d. Сервер сейчас недоступен.".format(
+                c.get(Calendar.HOUR_OF_DAY), c.get(Calendar.MINUTE))
+        }
+        return null
+    }
+}
+
+/** Пробуждение компьютера по сети (Wake-on-LAN). */
+object Wol {
+    fun send(mac: String) {
+        val hex = mac.replace(Regex("[^0-9A-Fa-f]"), "")
+        if (hex.length != 12) return
+        val macBytes = ByteArray(6) { i -> hex.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
+        val packet = ByteArray(102)
+        for (i in 0 until 6) packet[i] = 0xFF.toByte()
+        for (i in 1..16) System.arraycopy(macBytes, 0, packet, i * 6, 6)
+        DatagramSocket().use { s ->
+            s.broadcast = true
+            val addr = InetAddress.getByName("255.255.255.255")
+            for (port in intArrayOf(9, 7)) s.send(DatagramPacket(packet, packet.size, addr, port))
+        }
+    }
+}
+
+/** Распаковка русской модели распознавания речи из приложения в память телефона. */
+object ModelInstaller {
+    private const val ASSET = "model-ru"
+
+    fun ensure(ctx: Context): File {
+        val dir = File(ctx.filesDir, ASSET)
+        val marker = File(dir, ".installed")
+        val info = ctx.packageManager.getPackageInfo(ctx.packageName, 0)
+        val ver = if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else @Suppress("DEPRECATION") info.versionCode.toLong()
+        if (marker.exists() && marker.readText() == ver.toString()) return dir
+        dir.deleteRecursively()
+        copy(ctx.assets, ASSET, dir)
+        marker.writeText(ver.toString())
+        return dir
+    }
+
+    private fun copy(am: AssetManager, path: String, target: File) {
+        val list = am.list(path) ?: emptyArray()
+        if (list.isEmpty()) {
+            target.parentFile?.mkdirs()
+            am.open(path).use { inp -> FileOutputStream(target).use { inp.copyTo(it) } }
+        } else {
+            target.mkdirs()
+            for (name in list) copy(am, "$path/$name", File(target, name))
+        }
+    }
+}
+
+/** Уведомления. */
+object Notifs {
+    const val CH_LISTEN = "kasper_listen"
+    const val CH_ALERT = "kasper_alert"
+    private var alertId = 100
+
+    fun channels(ctx: Context) {
+        if (Build.VERSION.SDK_INT < 26) return
+        val nm = ctx.getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(
+            NotificationChannel(CH_LISTEN, "Каспер слушает", NotificationManager.IMPORTANCE_LOW))
+        nm.createNotificationChannel(
+            NotificationChannel(CH_ALERT, "Напоминания Каспера", NotificationManager.IMPORTANCE_HIGH))
+    }
+
+    fun openApp(ctx: Context): PendingIntent = PendingIntent.getActivity(
+        ctx, 0, Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+
+    fun alert(ctx: Context, title: String, text: String) {
+        channels(ctx)
+        val n = NotificationCompat.Builder(ctx, CH_ALERT)
+            .setSmallIcon(android.R.drawable.ic_popup_reminder)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setContentIntent(openApp(ctx))
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .build()
+        try {
+            NotificationManagerCompat.from(ctx).notify(alertId++, n)
+        } catch (e: SecurityException) { /* нет разрешения на уведомления */ }
+    }
+
+    fun needTap(ctx: Context) =
+        alert(ctx, "Каспер выключен", "Нажми, чтобы снова включить Каспера.")
+}

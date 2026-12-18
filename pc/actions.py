@@ -256,6 +256,17 @@ UK_SAY = [
     ("в загрузки", "у завантаження"), ("файл «", "файл «"), ("папку «", "папку «"), ("» в «", "» на «"),
     ("Файл «", "Файл «"), ("» уже есть.", "» вже є."), ("Компьютер подключён.", "Компʼютер підключено."),
     ("Каспер на связи.", "Каспер на звʼязку."),
+    ("Несохранённые файлы пропадут.", "Незбережені файли зникнуть."),
+    ("Выключить компьютер", "Вимкнути компʼютер"), ("Перезагрузить компьютер", "Перезавантажити компʼютер"),
+    ("Выключаю через 30 секунд. Чтобы отменить, скажи: отмени выключение.",
+     "Вимикаю за 30 секунд. Щоб скасувати, скажи: скасуй вимкнення."),
+    ("Перезагружаю через 30 секунд. Чтобы отменить, скажи: отмени выключение.",
+     "Перезавантажую за 30 секунд. Щоб скасувати, скажи: скасуй вимкнення."),
+    ("Перевести компьютер в сон?", "Приспати компʼютер?"), ("Усыпляю.", "Присипляю."),
+    ("Отменил выключение.", "Скасував вимкнення."), ("Блокирую.", "Блокую."),
+    ("Не нашёл программу «", "Не знайшов програму «"),
+    ("Будильник!", "Будильник!"), ("Время вышло!", "Час вийшов!"),
+    ("Звонить я умею только с телефона.", "Дзвонити я вмію тільки з телефона."),
 ]
 
 
@@ -395,5 +406,145 @@ def plan(text, last_undo=None, lang="ru"):
             q = re.sub(r"^(сайт|страницу)\s+", "", what)
             return Plan("open", f"Ищу сайт {q}.",
                         lambda: open_url("https://www.google.com/search?q=" + urllib.parse.quote(q)))
+        try:
+            found = find_program(what)
+        except Exception:
+            found = None
+        if found:
+            ppath, pname = found
+            return Plan("open", f"Открываю {pname}.", lambda: open_path(ppath))
         return None  # пусть сервер попробует понять
+    return None
+
+
+# ------------------------------------------------------------------ программы, звук, питание
+PROGRAM_ALIASES = {
+    "ворд": "word", "word": "word", "эксель": "excel", "ексель": "excel", "excel": "excel",
+    "поверпоинт": "powerpoint", "пауэрпоинт": "powerpoint", "аутлук": "outlook",
+    "телеграм": "telegram", "телеграмм": "telegram", "вайбер": "viber", "скайп": "skype",
+    "зум": "zoom", "тимс": "teams", "дискорд": "discord", "стим": "steam", "спотифай": "spotify",
+    "фотошоп": "photoshop", "эни деск": "anydesk", "энидеск": "anydesk", "тим вьювер": "teamviewer",
+    "тимвьювер": "teamviewer", "файрфокс": "firefox", "мозилу": "firefox", "опера": "opera",
+    "едж": "edge", "эдж": "edge", "вэ эс код": "visual studio code", "акробат": "acrobat",
+    "один с": "1c", "1с": "1c", "один эс": "1c", "вордпад": "wordpad",
+}
+SYSTEM_PROGRAMS = {
+    "калькулятор": "calc.exe", "блокнот": "notepad.exe", "проводник": "explorer.exe",
+    "провідник": "explorer.exe", "диспетчер задач": "taskmgr.exe", "диспетчер завдань": "taskmgr.exe",
+    "панель управления": "control.exe", "панель керування": "control.exe",
+    "параметры": "ms-settings:", "настройки": "ms-settings:", "налаштування": "ms-settings:",
+    "пейнт": "mspaint.exe", "paint": "mspaint.exe", "командную строку": "cmd.exe",
+    "командний рядок": "cmd.exe", "ножницы": "snippingtool.exe", "ножиці": "snippingtool.exe",
+}
+TRANSLIT = dict(zip("абвгдеёжзийклмнопрстуфхцчшщъыьэюяіїєґ",
+                    ["a", "b", "v", "g", "d", "e", "e", "zh", "z", "i", "y", "k", "l", "m", "n", "o", "p",
+                     "r", "s", "t", "u", "f", "h", "ts", "ch", "sh", "sch", "", "y", "", "e", "yu", "ya",
+                     "i", "yi", "ye", "g"]))
+
+
+def translit(s):
+    return "".join(TRANSLIT.get(ch, ch) for ch in s.lower())
+
+
+def _start_menu_links():
+    roots = [os.path.join(os.environ.get("PROGRAMDATA", r"C:\ProgramData"), r"Microsoft\Windows\Start Menu\Programs"),
+             os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs"),
+             folders()["desktop"]]
+    out = []
+    for r in roots:
+        for dp, _, files in os.walk(r):
+            for f in files:
+                if f.lower().endswith((".lnk", ".url")) and not re.search(r"uninstall|удал|readme|help", f, re.I):
+                    out.append((os.path.splitext(f)[0], os.path.join(dp, f)))
+    return out
+
+
+def find_program(spoken):
+    """«ворд» → путь к ярлыку Word (или команда Windows). None — не нашёл."""
+    q = norm(spoken)
+    q = re.sub(r"^(программу|приложение|програму|застосунок)\s+", "", q)
+    if q in SYSTEM_PROGRAMS:
+        return SYSTEM_PROGRAMS[q], q
+    target = PROGRAM_ALIASES.get(q) or translit(q)
+    best, best_score = None, 0.0
+    for name, path in _start_menu_links():
+        n = name.lower()
+        score = difflib.SequenceMatcher(None, target, n).ratio()
+        if target in n.split() or n.startswith(target):
+            score = max(score, 0.9)
+        elif target in n:
+            score = max(score, 0.75)
+        if score > best_score:
+            best, best_score = (path, name), score
+    return best if best_score >= 0.6 else None
+
+
+def _key(vk, times=1):
+    import ctypes
+    for _ in range(times):
+        ctypes.windll.user32.keybd_event(vk, 0, 0, 0)
+        ctypes.windll.user32.keybd_event(vk, 0, 2, 0)
+
+
+def media(cmd):
+    vk = {"play": 0xB3, "pause": 0xB3, "next": 0xB0, "prev": 0xB1}[cmd]
+    _key(vk)
+
+
+def volume(cmd, value=None):
+    if cmd == "up":
+        _key(0xAF, 5)          # +10%
+    elif cmd == "down":
+        _key(0xAE, 5)
+    elif cmd in ("mute", "unmute"):
+        _key(0xAD)
+    elif cmd == "set":
+        _key(0xAE, 50)
+        _key(0xAF, int(round((value or 0) / 2)))
+
+
+def power(cmd, delay=30):
+    import ctypes
+    if cmd == "lock":
+        ctypes.windll.user32.LockWorkStation()
+    elif cmd == "shutdown":
+        subprocess.run(["shutdown", "/s", "/t", str(delay)], creationflags=0x08000000)
+    elif cmd == "restart":
+        subprocess.run(["shutdown", "/r", "/t", str(delay)], creationflags=0x08000000)
+    elif cmd == "cancel_shutdown":
+        subprocess.run(["shutdown", "/a"], creationflags=0x08000000)
+    elif cmd == "sleep":
+        subprocess.run(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"], creationflags=0x08000000)
+
+
+def server_action_plan(a, remote=False):
+    """Команда от сервера → Plan (что сказать и что сделать)."""
+    t = a.get("type")
+    if t == "media":
+        return Plan("open", "", lambda: media(a["cmd"]))
+    if t == "volume":
+        return Plan("open", "", lambda: volume(a["cmd"], a.get("value")))
+    if t == "open":
+        found = find_program(a.get("name", ""))
+        if not found:
+            return Plan("open", f"Не нашёл программу «{a.get('name', '')}».")
+        path, name = found
+        return Plan("open", f"Открываю {name}.", lambda: open_path(path))
+    if t == "pc":
+        cmd = a["cmd"]
+        if cmd == "lock":
+            return Plan("open", "Блокирую.", lambda: power("lock"))
+        if cmd == "cancel_shutdown":
+            return Plan("open", "Отменил выключение.", lambda: power("cancel_shutdown"))
+        if cmd == "sleep":
+            if remote:
+                return Plan("open", "", lambda: power("sleep"))
+            return Plan("change", "Усыпляю.", lambda: power("sleep"), confirm="Перевести компьютер в сон?")
+        if cmd in ("shutdown", "restart"):
+            what = "Выключить компьютер" if cmd == "shutdown" else "Перезагрузить компьютер"
+            done = ("Выключаю через 30 секунд. Чтобы отменить, скажи: отмени выключение."
+                    if cmd == "shutdown" else "Перезагружаю через 30 секунд. Чтобы отменить, скажи: отмени выключение.")
+            if remote:   # уже подтвердили голосом на телефоне
+                return Plan("open", "", lambda: power(cmd, 60))
+            return Plan("danger", done, lambda: power(cmd, 30), confirm=f"{what}? Несохранённые файлы пропадут.")
     return None

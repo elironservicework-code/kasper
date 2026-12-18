@@ -24,10 +24,10 @@ jobs:
           python-version: '3.11'
 
       - name: Python packages
-        run: pip install vosk sounddevice numpy "sherpa-onnx<2" pystray pillow send2trash pyinstaller
+        run: pip install vosk sounddevice numpy "sherpa-onnx<2" pystray pillow send2trash pyinstaller "faster-whisper>=1.1" huggingface_hub
 
       - name: Build Kasper.exe
-        run: pyinstaller --noconfirm --windowed --name Kasper --collect-all vosk --collect-all sherpa_onnx --collect-all _sounddevice_data --hidden-import pystray._win32 pc/kasper_pc.py
+        run: pyinstaller --noconfirm --windowed --name Kasper --collect-all vosk --collect-all sherpa_onnx --collect-all _sounddevice_data --collect-all faster_whisper --collect-all ctranslate2 --collect-all tokenizers --collect-all av --collect-submodules huggingface_hub --exclude-module onnxruntime --hidden-import pystray._win32 pc/kasper_pc.py
 
       - name: Speech models (Vosk ru+uk, voices Ruslan + Mykyta)
         shell: bash

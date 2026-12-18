@@ -30,6 +30,7 @@ sys.path.insert(0, BASE_DIR)
 import actions  # noqa: E402
 
 WAKE_RE = re.compile(r"касп[еэи]р\S*")
+WAKE_ANY_RE = re.compile(r"(касп[еэиі]р\w*|kasper\w*|casper\w*|гаспер\w*)", re.I)
 YES = {"да", "ага", "конечно", "давай", "подтверждаю", "выполняй", "угу", "да да", "делай",
        "так", "звісно", "авжеж", "підтверджую", "виконуй", "так так"}
 
@@ -88,6 +89,9 @@ class Server:
     def ask(self, text, lang="ru"):
         return self._req("POST", "/api/ask", {"text": text, "device": DEVICE, "lang": lang})
 
+    def inbox(self):
+        return self._req("GET", "/api/inbox?device=" + DEVICE, timeout=8).get("items", [])
+
     def due(self):
         return self._req("GET", "/api/reminders/due?device=" + DEVICE, timeout=10).get("items", [])
 
@@ -112,7 +116,7 @@ def normalize_base(addr):
     return a
 
 
-# ------------------------------------------------------------------ голос (Ирина)
+# ------------------------------------------------------------------ голоса
 class Voice:
     """Голоса: русский — Руслан, украинский — Микита."""
     VOICES = (("ru", "voice-ru", None), ("uk", "voice-uk", "mykyta"))
@@ -157,32 +161,106 @@ class Voice:
         a = self.tts[lang].generate(text, sid=self.sid.get(lang, 0), speed=1.0)
         return a.samples, a.sample_rate
 
+    @staticmethod
+    def sentences(text):
+        """Режем ответ на фразы, чтобы начать говорить, не дожидаясь всего текста."""
+        parts = re.split(r"(?<=[.!?…;])\s+", text.strip())
+        out = []
+        for p in parts:
+            if out and len(out[-1]) < 25:
+                out[-1] += " " + p      # совсем короткие фразы склеиваем
+            else:
+                out.append(p)
+        return [p for p in out if p.strip()]
+
     def say(self, text, lang="ru"):
         if not text:
             return
         with self.lock:
+            if lang not in ("ru", "uk"):
+                self._sapi(text, lang)      # перевод на другой язык — системный голос Windows
+                return
             try:
                 if self.tts:
+                    import concurrent.futures
                     import numpy as np
                     import sounddevice as sd
-                    samples, sr = self.synth(text, lang)
-                    sd.play(np.asarray(samples, dtype=np.float32), sr)
-                    sd.wait()
+                    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+                        jobs = [pool.submit(self.synth, p, lang) for p in self.sentences(text)]
+                        for job in jobs:          # пока звучит одна фраза, следующая уже готовится
+                            samples, sr = job.result()
+                            sd.play(np.asarray(samples, dtype=np.float32), sr)
+                            sd.wait()
                     return
             except Exception:
                 log.exception("ошибка озвучки")
-            self._sapi(text)
+            self._sapi(text, lang)
 
     @staticmethod
-    def _sapi(text):
+    def _sapi(text, lang="ru"):
         if sys.platform != "win32":
             return
         import subprocess
         safe = text.replace("'", "''")
+        culture = {"ru": "ru-RU", "uk": "uk-UA", "en": "en-US", "de": "de-DE", "pl": "pl-PL", "fr": "fr-FR",
+                   "es": "es-ES", "it": "it-IT"}.get(lang, "en-US")
         ps = ("Add-Type -AssemblyName System.Speech; $s=New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+              f"try {{ $s.SelectVoiceByHints('NotSet','NotSet',0,[System.Globalization.CultureInfo]'{culture}') }} catch {{}}; "
               f"$s.Speak('{safe}')")
         subprocess.run(["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
                        creationflags=0x08000000)
+
+
+# ------------------------------------------------------------------ точное распознавание (Whisper)
+class Whisper:
+    """Офлайн-распознаватель Whisper: понимает русский и украинский точнее, сам определяет язык.
+    Модель (~500 МБ) скачивается один раз при первом запуске."""
+    REPO = "Systran/faster-whisper-small"
+
+    def __init__(self, ui=None):
+        self.model = None
+        self.ui = ui
+        self.dir = os.path.join(DATA_DIR, "whisper-small")
+        self.error = ""
+
+    def load(self):
+        try:
+            from faster_whisper import WhisperModel
+            if not os.path.exists(os.path.join(self.dir, "model.bin")):
+                if self.ui:
+                    self.ui.status("Скачиваю точный распознаватель речи (около 500 МБ, один раз)…")
+                from huggingface_hub import snapshot_download
+                snapshot_download(self.REPO, local_dir=self.dir)
+            self.model = WhisperModel(self.dir, device="cpu", compute_type="int8",
+                                      cpu_threads=max(2, min(8, (os.cpu_count() or 4))))
+            log.info("Whisper загружен")
+            return True
+        except Exception as e:
+            self.error = str(e)[:200]
+            log.exception("Whisper не загрузился, остаётся Vosk")
+            return False
+
+    def transcribe(self, pcm16, prefer="ru"):
+        """pcm16: bytes 16 кГц моно. Возвращает (текст, язык)."""
+        import numpy as np
+        audio = np.frombuffer(pcm16, dtype=np.int16).astype(np.float32) / 32768.0
+        lang = prefer
+        try:
+            _, _, probs = self.model.detect_language(audio)
+            p = dict(probs)
+            pru, puk = p.get("ru", 0.0), p.get("uk", 0.0)
+            if prefer == "ru":
+                pru += 0.05
+            else:
+                puk += 0.05
+            lang = "uk" if puk > pru else "ru"
+        except Exception:
+            log.exception("определение языка")
+        segs, _ = self.model.transcribe(audio, language=lang, beam_size=1, vad_filter=False,
+                                        without_timestamps=True, condition_on_previous_text=False,
+                                        initial_prompt="Каспер.")
+        text = " ".join(x.text.strip() for x in segs).strip()
+        return text, lang
 
 
 # ------------------------------------------------------------------ мозг ПК
@@ -201,6 +279,9 @@ class Kasper:
         self.audio_q = queue.Queue()
         self.running = True
         self.lang = "ru"            # язык последней фразы
+        self.whisper = Whisper(ui)
+        self.alarms = []            # (kind, timer, when)
+        self.ringing = threading.Event()
 
     def tr(self, text):
         return actions.say_uk(text) if self.lang == "uk" else text
@@ -258,6 +339,9 @@ class Kasper:
                 return 0.0
             return sum(w.get("conf", 0) for w in words) / len(words)
 
+        threading.Thread(target=self.whisper.load, daemon=True).start()
+        utter = bytearray()          # звук текущей фразы — для точного распознавания
+        MAX_UTTER = 16000 * 2 * 15
         while self.running:
             try:
                 with sd.RawInputStream(samplerate=16000, blocksize=4000, dtype="int16",
@@ -272,13 +356,19 @@ class Kasper:
                         if self.mode in ("command", "confirm") and time.time() > self.cmd_deadline:
                             for r in recs.values():
                                 r.Reset()
+                            utter.clear()
                             self.on_timeout()
                             continue
                         if data is None:
                             continue
+                        utter.extend(data)
+                        if len(utter) > MAX_UTTER:
+                            del utter[:len(utter) - MAX_UTTER]
                         done = [lang for lang, r in recs.items() if r.AcceptWaveform(data)]
                         if not done:
                             continue
+                        self.last_audio = bytes(utter)
+                        utter.clear()
                         # Одна фраза закончилась — сравниваем, на каком языке она понятнее
                         results = {}
                         for lang, r in recs.items():
@@ -317,22 +407,41 @@ class Kasper:
         self.cmd_deadline = time.time() + 10
         self.ui.status("Слушаю команду…")
 
+    def accurate(self, fallback_text, fallback_lang):
+        """Переслушивает последнюю фразу точным распознавателем (если он готов)."""
+        audio = getattr(self, "last_audio", b"")
+        if self.whisper.model is None or len(audio) < 16000 * 2 * 0.3:
+            return fallback_text, fallback_lang
+        try:
+            t0 = time.time()
+            text, lang = self.whisper.transcribe(audio, self.lang)
+            log.info("whisper %.1f c", time.time() - t0)
+            text = re.sub(r"[.!?…]+$", "", text).strip()
+            return (text, lang) if text else (fallback_text, fallback_lang)
+        except Exception:
+            log.exception("whisper")
+            return fallback_text, fallback_lang
+
     def on_text(self, text, lang="ru", all_texts=None):
+        if self.ringing.is_set() and re.search(r"стоп|хватит|выключи|досить|вимкни|тихо", text):
+            self.ringing.clear()
+            return
         if self.mode == "wake":
-            m = WAKE_RE.search(text)
-            if not m:
-                # слово «Каспер» могло распознаться только моделью другого языка
-                if not any(WAKE_RE.search(t or "") for t in (all_texts or {}).values()):
-                    return
-                rest = text.split(" ", 1)[1] if " " in text else ""
+            if not any(WAKE_RE.search(t or "") for t in [text, *(all_texts or {}).values()]):
+                return
+            text, lang = self.accurate(text, lang)
+            m = WAKE_ANY_RE.search(text)
+            if m:
+                rest = text[m.end():].strip(" ,.!?—-")
             else:
-                rest = text[m.end():].strip()
+                rest = text.split(" ", 1)[1] if " " in text else ""
             self.lang = lang
             if len(rest) >= 2:
                 self.handle(rest, True, lang)
             else:
                 self.start_command("Слушаю")
         elif self.mode == "command":
+            text, lang = self.accurate(text, lang)
             self.lang = lang
             self.handle(text, True, lang)
         elif self.mode == "confirm":
@@ -374,7 +483,96 @@ class Kasper:
             self.mode = "wake"
             self.ui.status("Жду слово «Каспер»")
             return
+        a = r.get("action")
+        if a and self.do_action(a, r, voice):
+            return
+        say_lang = r.get("lang") or lang
+        if say_lang not in ("ru", "uk"):       # перевод: говорим системным голосом нужного языка
+            self.ui.show(f"Каспер: {r.get('say', '')}")
+            if voice:
+                self.speaking.set()
+                try:
+                    self.voice.say(r.get("say", ""), say_lang)
+                finally:
+                    self.speaking.clear()
+            self.mode = "wake"
+            self.ui.status("Жду слово «Каспер»")
+            return
         self.reply(r.get("say", "Готово."), voice, expect=r.get("expect_reply"), translate=False)
+
+    # ---------- команды от сервера
+    def do_action(self, a, r, voice, remote=False):
+        """Выполняет команду сервера. True — ответ уже дан."""
+        t = a.get("type")
+        say = r.get("say", "") if r else ""
+        if t in ("alarm", "timer"):
+            self.add_alarm(t, a)
+            return False
+        if t == "alarm_cancel":
+            kind = a.get("kind", "alarm")
+            for k, tm, _ in list(self.alarms):
+                if k == kind:
+                    tm.cancel()
+            self.alarms = [x for x in self.alarms if x[0] != kind]
+            self.ringing.clear()
+            return False
+        if t == "lang":
+            self.lang = a.get("value", "ru")
+            return False
+        p = actions.server_action_plan(a, remote=remote)
+        if p is None:
+            return False
+        if not p.say and say:
+            p.say = say
+        if remote:
+            try:
+                if p.run:
+                    p.run()
+            except Exception:
+                log.exception("удалённая команда")
+            return True
+        self.run_plan(p, voice)
+        return True
+
+    def add_alarm(self, kind, a):
+        delay = max(0, a.get("at", time.time()) - time.time())
+        tm = threading.Timer(delay, self.fire_alarm, args=(kind,))
+        tm.daemon = True
+        tm.start()
+        self.alarms.append((kind, tm, a.get("at")))
+
+    def fire_alarm(self, kind):
+        self.alarms = [x for x in self.alarms if x[1].is_alive() and x[1] is not threading.current_thread()]
+        text = "Будильник!" if kind == "alarm" else "Время вышло!"
+        self.ui.notify(self.tr(text))
+        self.ringing.set()
+        end = time.time() + (60 if kind == "alarm" else 20)
+        while self.ringing.is_set() and time.time() < end and self.running:
+            try:
+                import winsound
+                for _ in range(3):
+                    winsound.Beep(988, 180)
+                    time.sleep(0.08)
+            except Exception:
+                pass
+            if self.mode == "wake" and not self.speaking.is_set():
+                self.say(text)
+            time.sleep(2.5)
+        self.ringing.clear()
+
+    def inbox_loop(self):
+        """Команды для компьютера, отданные с телефона (например «заблокируй компьютер»)."""
+        while self.running:
+            time.sleep(4)
+            if not self.cfg.get("base") or not self.cfg.get("key"):
+                continue
+            try:
+                items = self.server.inbox()
+            except Exception:
+                continue
+            for a in items:
+                log.info("команда с телефона: %s", a)
+                self.do_action(a, None, voice=False, remote=True)
 
     def reply(self, text, voice=True, expect=False, translate=True):
         if translate:
@@ -679,8 +877,25 @@ def selftest():
         import send2trash  # noqa
         assert actions.plan("открой ютуб") is not None
         assert actions.plan("відкрий ютуб", lang="uk") is not None
+        assert actions.find_program("калькулятор") is not None
+        assert actions.server_action_plan({"type": "pc", "cmd": "shutdown"}).level == "danger"
+        assert len(Voice.sentences("Привет. Сегодня плюс пять, ясно. Ветер слабый!")) >= 2
+        # точный распознаватель: озвучиваем фразу Русланом и Микитой и распознаём обратно
+        import numpy as np
+        w = Whisper()
+        assert w.load(), f"whisper: {w.error}"
+        res = []
+        for text, lang, data in (("Каспер, который сейчас час?", "ru", None), ("Каспер, котра зараз година?", "uk", None)):
+            smp, rate = v.synth(text, lang)
+            smp = np.asarray(smp, dtype=np.float32)
+            n = int(len(smp) * 16000 / rate)
+            pcm = np.interp(np.linspace(0, len(smp) - 1, n), np.arange(len(smp)), smp)
+            pcm16 = (np.clip(pcm, -1, 1) * 32767).astype(np.int16).tobytes()
+            t0 = time.time()
+            heard, hl = w.transcribe(pcm16, "ru")
+            res.append(f"{lang}->{hl} '{heard}' {time.time() - t0:.1f}s")
         with open(out, "w", encoding="utf-8") as f:
-            f.write(f"OK ru={len(samples)} uk={len(s2)} sr={sr} uk_sid={v.sid.get('uk')}")
+            f.write(f"OK ru={len(samples)} uk={len(s2)} sr={sr} uk_sid={v.sid.get('uk')} | " + " | ".join(res))
         return 0
     except Exception as e:
         with open(out, "w", encoding="utf-8") as f:
@@ -711,6 +926,7 @@ def main():
     ui.start_tray()
     threading.Thread(target=k.listen_loop, daemon=True).start()
     threading.Thread(target=k.reminder_loop, daemon=True).start()
+    threading.Thread(target=k.inbox_loop, daemon=True).start()
     ui.root.mainloop()
     k.running = False
 

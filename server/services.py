@@ -169,8 +169,17 @@ class Gemini:
         self.think_mode = 0
         self.last_ms = 0
 
+    FALLBACK_MODEL = "gemini-flash-lite-latest"
+
     def available(self, cfg):
         return bool(cfg.get("gemini_api_key")) and time.time() >= self.cool_until
+
+    def _models(self, cfg):
+        main = cfg.get("gemini_model") or "gemini-flash-latest"
+        now = time.time()
+        cool = getattr(self, "model_cool", {})
+        out = [m for m in dict.fromkeys([main, self.FALLBACK_MODEL]) if cool.get(m, 0) <= now]
+        return out
 
     def ask(self, cfg, history, prompt, lang="ru", system=None):
         if lang == "uk" and system is None:
@@ -179,12 +188,19 @@ class Gemini:
             raise LLMBusy("no key")
         if time.time() < self.cool_until:
             raise LLMBusy("cooldown")
-        model = cfg.get("gemini_model") or "gemini-flash-latest"
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        if not hasattr(self, "model_cool"):
+            self.model_cool = {}
+        models = self._models(cfg)
+        if not models:
+            self.cool_until = min(self.model_cool.values())
+            raise LLMBusy("quota")
         contents = [{"role": r, "parts": [{"text": t}]} for r, t in history]
         contents.append({"role": "user", "parts": [{"text": prompt}]})
         t0 = time.time()
+        mi, net_retry = 0, True
         while True:
+            model = models[mi]
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             # Новые модели не принимают temperature/top_p — оставляем только самое необходимое.
             body = {
                 "system_instruction": {"parts": [{"text": system or SYSTEM_PROMPT}]},
@@ -207,16 +223,27 @@ class Gemini:
                     log.info("Gemini: настройка %s не подошла, пробую другую", mode)
                     self.think_mode += 1
                     continue
-                self.last_error = f"HTTP {e.code}: {detail}"
+                self.last_error = f"{model} HTTP {e.code}: {detail}"
                 log.warning("Gemini: %s", self.last_error)
-                if e.code in (429, 500, 502, 503, 504):
-                    self.cool_until = time.time() + (60 if e.code != 429 else 300)
+                if e.code in (429, 404, 500, 502, 503, 504):
+                    # лимит или сбой у этой модели — на время переходим на запасную
+                    long = e.code == 404 or re.search(r"per ?day|daily|PerDay", detail, re.I)
+                    self.model_cool[model] = time.time() + (3600 if long else (60 if e.code == 429 else 20))
+                    if mi + 1 < len(models):
+                        mi += 1
+                        continue
+                    self.cool_until = time.time() + (60 if e.code == 429 else 15)
+                    raise LLMBusy("quota" if e.code == 429 else f"http {e.code}")
                 raise LLMBusy(f"http {e.code}")
             except Exception as e:
                 self.last_error = str(e)[:300]
                 log.warning("Gemini: %s", self.last_error)
-                self.cool_until = time.time() + 60
-                raise LLMBusy(str(e))
+                if net_retry:            # сбой связи — одна быстрая повторная попытка
+                    net_retry = False
+                    time.sleep(0.5)
+                    continue
+                self.cool_until = time.time() + 10
+                raise LLMBusy("net")
         self.last_ms = int((time.time() - t0) * 1000)
         data = json.loads(raw)
         parts = (data.get("candidates") or [{}])[0].get("content", {}).get("parts", [])

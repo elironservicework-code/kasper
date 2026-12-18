@@ -53,6 +53,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        KasperService.DEVICE = Prefs(this).deviceId
         title = "Каспер"
         setContentView(buildUi())
     }

@@ -2,5 +2,6 @@ server.py
 services.py
 brain.py
 lang_uk.py
+skills.py
 page.html
 update.sh

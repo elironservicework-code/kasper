@@ -1,4 +1,4 @@
-"""Работа с CRM голосом: RO App (официальный Public API v2) и Friends Service (подключается отдельно).
+"""Работа с CRM голосом: RO App (официальный Public API v2) и Friends Service (своя система, API v1).
 
 Что умеет: найти заказ по номеру, телефону, модели или неисправности; создать заказ; изменить
 неисправность/заметку/цену; сменить статус; добавить комментарий; сводка (сколько новых, в работе, готово).
@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import time
+import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -86,12 +87,42 @@ def _pick(o, *paths):
 
 
 class CrmError(Exception):
-    pass
+    def __init__(self, msg, code=None, http=None):
+        super().__init__(str(msg).rstrip(". "))
+        self.code = code
+        self.http = http
+
+
+def best_name(spoken, items, need=0.5):
+    """items: [(значение, «название»)]. Возвращает значение с лучшим совпадением слов или None."""
+    words = set(tokens_of(spoken))
+    best, score = None, 0
+    for val, name in items:
+        sw = set(tokens_of(name))
+        if not sw:
+            continue
+        common = len(words & sw)
+        # частичное совпадение по началу слова: «готов» ~ «готово»
+        common += 0.5 * sum(1 for a in words for b in sw if a != b and len(a) >= 4 and (a.startswith(b[:4]) or b.startswith(a[:4])))
+        sc = common / len(sw)
+        if sc > score:
+            best, score = val, sc
+    return best if score >= need else None
+
+
+def money(kop):
+    """150050 копеек → «1500,50», 150000 → «1500»."""
+    try:
+        kop = int(kop)
+    except (TypeError, ValueError):
+        return None
+    return str(kop // 100) if kop % 100 == 0 else f"{kop / 100:.2f}".replace(".", ",")
 
 
 # ================================================================ RO App
 class RoApp:
     NAME = "RO App"
+    KEY = "roapp"
     BASE = "https://api.roapp.io/v2"
 
     def __init__(self, get_cfg):
@@ -161,19 +192,7 @@ class RoApp:
         return self._cached("statuses", load)
 
     def status_by_name(self, spoken):
-        words = set(tokens_of(spoken))
-        best, score = None, 0
-        for s in self.statuses():
-            sw = set(tokens_of(s["name"]))
-            if not sw:
-                continue
-            common = len(words & sw)
-            # частичное совпадение по началу слова: «готов» ~ «готово»
-            common += 0.5 * sum(1 for a in words for b in sw if a != b and len(a) >= 4 and (a.startswith(b[:4]) or b.startswith(a[:4])))
-            sc = common / len(sw)
-            if sc > score:
-                best, score = s, sc
-        return best if score >= 0.5 else None
+        return best_name(spoken, [(s, s["name"]) for s in self.statuses()])
 
     def _first_id(self, path, key):
         def load():
@@ -304,10 +323,400 @@ class RoApp:
     def oid(o):
         return _pick(o, "id")
 
+    @staticmethod
+    def num(o):
+        return _pick(o, "number", "id_label", "id")
+
+    @staticmethod
+    def device_label(spoken):
+        return spoken
+
+    # ---------- подготовка изменений (что спросить перед «да»)
+    def plan_status(self, o, spoken):
+        st = self.status_by_name(spoken)
+        num = self.num(o)
+        if not st:
+            names = ", ".join(s["name"] for s in self.statuses()[:8])
+            return {"say": f"Не нашёл статус «{spoken}». Есть такие: {names}."}
+        d = {"what": "status", "id": self.oid(o), "num": num, "status_id": st["id"], "status": st["name"]}
+        return {"confirm": d, "q": f"Сменить статус заказа {num} на «{st['name']}»? Скажи «да» или «нет»."}
+
+    def plan_update(self, o, field, value):
+        num = self.num(o)
+        if field == "estimated_price":
+            value = digits(value)
+            if not value:
+                return {"say": "Не понял сумму."}
+        if field == "diagnosis":
+            field, value = "manager_notes", f"Диагноз: {value}"
+        names = {"malfunction": "неисправность", "manager_notes": "заметку", "estimated_price": "сумму"}
+        d = {"what": "update", "id": self.oid(o), "num": num, "fields": {field: value}}
+        return {"confirm": d, "q": f"Изменить в заказе {num} {names[field]} на «{value}»? Скажи «да» или «нет»."}
+
+    def apply(self, d):
+        w = d["what"]
+        if w == "status":
+            self.set_status(d["id"], d["status_id"])
+            return f"Готово, статус заказа {d['num']}: «{d['status']}»."
+        if w == "update":
+            self.update(d["id"], d["fields"])
+            return f"Готово, заказ {d['num']} изменён."
+        if w == "comment":
+            self.comment(d["id"], d["text"])
+            return f"Готово, комментарий к заказу {d['num']} добавлен."
+        if w == "create":
+            oid = self.create(d["phone"], d["name"], d["model"], d["malfunction"])
+            try:
+                num = self.num(self.get(oid)) or oid
+            except CrmError:
+                num = oid
+            return f"Готово, заказ создан. Номер {num}."
+        return "Готово."
+
+
+# ================================================================ Friends Service (своя система)
+CYR_LAT = str.maketrans("авекмнорстхі", "abekmhopctxi")
+APPLE = {"iphone": ("iPhone", "PHONE"), "ipad": ("iPad", "TABLET"), "macbook": ("MacBook", "LAPTOP"),
+         "imac": ("iMac", "ALL_IN_ONE"), "airpods": ("AirPods", "OTHER"), "watch": ("Watch", "OTHER")}
+PHONE_BRANDS = {"samsung", "xiaomi", "redmi", "poco", "huawei", "honor", "motorola", "nokia", "realme", "oppo",
+                "vivo", "oneplus", "pixel", "meizu", "zte", "tecno", "infinix", "galaxy"}
+OTHER_BRANDS = {"lenovo", "asus", "acer", "dell", "hp", "sony", "lg", "msi", "philips", "canon", "epson"}
+BRAND_FIX = {"redmi": ("Xiaomi", "Redmi"), "poco": ("Xiaomi", "Poco"), "pixel": ("Google", "Pixel"),
+             "galaxy": ("Samsung", "Galaxy"), "hp": ("HP", None), "lg": ("LG", None), "msi": ("MSI", None),
+             "zte": ("ZTE", None), "oneplus": ("OnePlus", None)}
+WORD_FIX = {"pro": "Pro", "max": "Max", "plus": "Plus", "mini": "mini", "ultra": "Ultra", "lite": "Lite",
+            "note": "Note", "galaxy": "Galaxy"}
+CATEGORY_WORDS = {
+    "телефон": "PHONE", "телефона": "PHONE", "смартфон": "PHONE", "смартфона": "PHONE", "мобильный": "PHONE",
+    "планшет": "TABLET", "планшета": "TABLET", "ноутбук": "LAPTOP", "ноутбука": "LAPTOP", "лэптоп": "LAPTOP",
+    "компьютер": "DESKTOP_PC", "компютер": "DESKTOP_PC", "системник": "DESKTOP_PC", "пк": "DESKTOP_PC",
+    "моноблок": "ALL_IN_ONE", "монитор": "MONITOR", "монітор": "MONITOR", "телевизор": "TV", "телевізор": "TV",
+    "тв": "TV", "принтер": "PRINTER", "мфу": "PRINTER", "приставка": "GAME_CONSOLE", "плейстейшн": "GAME_CONSOLE",
+    "playstation": "GAME_CONSOLE", "xbox": "GAME_CONSOLE", "иксбокс": "GAME_CONSOLE", "джойстик": "GAME_CONSOLE",
+}
+
+
+def device_guess(spoken):
+    """«айфон 11 про» → ("Apple", "iPhone 11 Pro", "PHONE"); «телевизор самсунг» → ("Samsung", "Samsung", "TV")."""
+    cat = None
+    words = []
+    for w in model_variants(spoken)[-1].split():
+        if w in CATEGORY_WORDS and not cat:
+            cat = CATEGORY_WORDS[w]
+            continue
+        words.append(w.translate(CYR_LAT) if any(c.isdigit() for c in w) else w)
+    if not words:
+        return "Другое", "не указана", cat or "OTHER"
+
+    def fmt(ws):
+        return " ".join(WORD_FIX.get(w, w if any(c.isdigit() for c in w) else w[:1].upper() + w[1:]) for w in ws)
+    first, rest = words[0], words[1:]
+    if first in APPLE:
+        name, c = APPLE[first]
+        return "Apple", " ".join([name] + [fmt([w]) for w in rest]), cat or c
+    if first == "apple":
+        return "Apple", fmt(rest) or "не указана", cat or "OTHER"
+    if first in BRAND_FIX:
+        brand, prefix = BRAND_FIX[first]
+        model = " ".join(x for x in [prefix, fmt(rest)] if x) or "не указана"
+        return brand, model, cat or ("PHONE" if first in PHONE_BRANDS else "OTHER")
+    model = fmt(rest) or "не указана"
+    if first in PHONE_BRANDS:
+        return fmt([first]), model, cat or "PHONE"
+    return fmt([first]), model, cat or "OTHER"
+
+
+FS_STATUSES = [
+    ("ACCEPTED", "Принят", ["принят", "принято", "приём", "прием", "новый"]),
+    ("DIAGNOSTICS", "Диагностика", ["диагностика", "на диагностику", "диагностику"]),
+    ("APPROVAL", "Согласование", ["согласование", "на согласование", "согласовать"]),
+    ("IN_PROGRESS", "В работе", ["в работе", "в работу", "работа", "ремонт", "в ремонт"]),
+    ("WAITING_PARTS", "Ждём запчасти", ["ждём запчасти", "ждем запчасти", "ожидание запчастей", "запчасти",
+                                         "ждём запчасть", "ждем запчасть", "ожидание"]),
+    ("READY", "Готов", ["готов", "готово", "готовый", "ремонт готов", "сделан", "сделано"]),
+    ("REFUSED", "Отказ", ["отказ", "отказался", "отказ от ремонта", "отказано"]),
+    ("ISSUED", "Выдан", ["выдан", "выдать", "выдали", "выдача", "выдай", "закрыт", "закрыть"]),
+]
+FS_LABEL = {c: lab for c, lab, _ in FS_STATUSES}
+
+
+class FriendsService:
+    NAME = "Friends Service"
+    KEY = "friends"
+
+    def __init__(self, get_cfg):
+        self.get_cfg = get_cfg
+        self._access = None
+        self._refresh = None
+        self._exp = 0.0
+        self._who = None
+        self._bad = None          # логин/пароль, которые сервер отверг: не повторяем, чтобы не заблокировали
+
+    def _creds(self):
+        c = self.get_cfg()
+        return (c.get("fs_url") or "").strip(), (c.get("fs_email") or "").strip(), c.get("fs_password") or ""
+
+    def configured(self):
+        return all(self._creds())
+
+    def base(self):
+        url = self._creds()[0].rstrip("/")
+        if not re.match(r"^https?://", url):
+            url = "https://" + url
+        if not url.endswith("/api/v1"):
+            url += "/api/v1"
+        return url
+
+    # ---------- HTTP
+    def _http(self, method, path, params=None, body=None, auth=True, idem=None, timeout=20):
+        q = "?" + urllib.parse.urlencode(params, doseq=True) if params else ""
+        data = json.dumps(body).encode() if body is not None else None
+        h = {"Accept": "application/json", "Content-Type": "application/json", "User-Agent": "KasperAssistant/0.6"}
+        if auth:
+            h["Authorization"] = "Bearer " + (self._access or "")
+        if idem:
+            h["Idempotency-Key"] = idem
+        req = urllib.request.Request(self.base() + path + q, data=data, method=method, headers=h)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                raw = r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            code, msg = None, None
+            try:
+                j = json.loads(e.read().decode("utf-8", "replace"))
+                code, msg = j.get("code"), j.get("message")
+            except Exception:
+                pass
+            log.warning("Friends Service %s %s: %s %s", method, path, e.code, code)
+            raise CrmError(msg or f"Friends Service ответил ошибкой {e.code}", code, e.code)
+        except Exception as e:
+            raise CrmError(f"нет связи с Friends Service: {e}")
+        return json.loads(raw) if raw.strip() else {}
+
+    def _take(self, r):
+        self._access, self._refresh = r.get("accessToken"), r.get("refreshToken")
+        self._exp = time.time() + int(r.get("expiresIn") or 900) - 30
+        self._who = r.get("user") or self._who
+
+    def login(self):
+        url, email, pw = self._creds()
+        if not (url and email and pw):
+            raise CrmError("Friends Service ещё не подключён")
+        if self._bad == (url, email, pw):
+            raise CrmError("Friends Service не принял email или пароль. Проверь их на странице настроек Каспера")
+        try:
+            r = self._http("POST", "/auth/login", body={"email": email, "password": pw,
+                                                         "deviceName": "Голосовой ассистент Каспер",
+                                                         "platform": "web"}, auth=False)
+        except CrmError as e:
+            if e.http in (400, 401, 403):
+                self._bad = (url, email, pw)
+                raise CrmError("Friends Service не принял email или пароль. Проверь их на странице настроек Каспера")
+            raise
+        self._take(r)
+
+    def _renew(self):
+        if self._refresh:
+            try:
+                self._take(self._http("POST", "/auth/refresh", body={"refreshToken": self._refresh}, auth=False))
+                return
+            except CrmError as e:
+                if e.http is None:
+                    raise
+        self.login()
+
+    def _req(self, method, path, params=None, body=None, idem=None):
+        if not self._access:
+            self.login()
+        elif time.time() > self._exp:
+            self._renew()
+        try:
+            return self._http(method, path, params, body, idem=idem)
+        except CrmError as e:
+            if e.http != 401:
+                raise
+        self._renew()
+        return self._http(method, path, params, body, idem=idem)
+
+    # ---------- поиск
+    def search(self, q, **params):
+        p = {"q": q, "pageSize": 5}
+        p.update(params)
+        return self._req("GET", "/orders", p).get("items") or []
+
+    def get(self, order_id):
+        return self._req("GET", f"/orders/{order_id}")
+
+    def find_number(self, number):
+        n = str(number).strip().lstrip("0") or "0"
+        res = self.search(n)
+        exact = [o for o in res if str(o.get("number")) == n or
+                 re.sub(r"\D", "", str(o.get("displayNumber") or "")).lstrip("0") == n]
+        return exact
+
+    def find_phone(self, phone):
+        d = norm_phone(phone)
+        return self.search(d[-10:] if len(d) >= 10 else d, sort="updatedAt", dir="desc")
+
+    def find_text(self, spoken):
+        s, lat = model_variants(spoken)[0], model_variants(spoken)[-1]
+        fix = lambda t: " ".join(w.translate(CYR_LAT) if any(c.isdigit() for c in w) else w for w in t.split())
+        cands = [fix(lat), lat, s]
+        words = fix(lat).split()
+        if len(words) > 1 and (words[0] in PHONE_BRANDS | OTHER_BRANDS | {"apple"}):
+            cands.append(" ".join(words[1:]))
+        for q in dict.fromkeys(c for c in cands if c):
+            res = self.search(q, sort="updatedAt", dir="desc")
+            if res:
+                return res
+        return []
+
+    def summary(self):
+        r = self._req("GET", "/orders", {"pageSize": 1})
+        today = datetime.now().strftime("%Y-%m-%d")
+        new_today = self._req("GET", "/orders", {"pageSize": 1, "from": today, "includeClosed": "true"}).get("total", 0)
+        parts = [f"Сегодня новых заказов: {new_today}."]
+        counts = r.get("counts") or {}
+        by = [f"«{FS_LABEL.get(c, c)}» — {n}" for c, _, _ in FS_STATUSES for k, n in counts.items() if k == c and n]
+        if by:
+            parts.append("По статусам: " + ", ".join(by) + ".")
+        sm = r.get("summary") or {}
+        extra = []
+        if sm.get("urgent"):
+            extra.append(f"Срочных: {sm['urgent']}")
+        if sm.get("overdue"):
+            extra.append(f"просрочено: {sm['overdue']}")
+        if extra:
+            parts.append(", ".join(extra) + ".")
+        if sm.get("unpaidCount"):
+            parts.append(f"Не оплачено заказов: {sm['unpaidCount']}, на сумму {money(sm.get('unpaidSum'))} грн.")
+        return " ".join(parts)
+
+    # ---------- как сказать вслух
+    @staticmethod
+    def oid(o):
+        return o.get("id")
+
+    @staticmethod
+    def num(o):
+        return o.get("number") or o.get("displayNumber") or o.get("id")
+
+    @staticmethod
+    def device_label(spoken):
+        b, m, _ = device_guess(spoken)
+        if m == "не указана" or b == "Другое":
+            return spoken
+        return m if m.lower().startswith(b.lower()) else f"{b} {m}"
+
+    @staticmethod
+    def describe(o):
+        dev = o.get("device") or {}
+        name = " ".join(x for x in (dev.get("brand"), dev.get("model")) if x)
+        parts = [f"Заказ {FriendsService.num(o)}"]
+        if name:
+            parts.append(name)
+        if o.get("reportedProblem"):
+            parts.append(str(o["reportedProblem"]))
+        s = ", ".join(parts) + "."
+        if o.get("status"):
+            s += f" Статус: {FS_LABEL.get(o['status'], o['status'])}."
+        cl = (o.get("client") or {}).get("fullName")
+        if cl:
+            s += f" Клиент: {cl}."
+        due = o.get("due")
+        if due is None and o.get("total") is not None:
+            due = int(o.get("total") or 0) - int(o.get("paidTotal") or 0)
+        if due and int(due) > 0:
+            s += f" К оплате: {money(due)} грн."
+        return s
+
+    # ---------- подготовка изменений
+    def plan_status(self, o, spoken):
+        code = best_name(spoken, [(c, n) for c, lab, names in FS_STATUSES for n in [lab] + names])
+        num = self.num(o)
+        if not code:
+            return {"say": f"Не нашёл статус «{spoken}». Есть такие: " + ", ".join(l for _, l, _ in FS_STATUSES) + "."}
+        card = self.get(self.oid(o))
+        cur = card.get("status")
+        label = FS_LABEL[code]
+        if cur == code:
+            return {"say": f"Заказ {num} уже в статусе «{label}»."}
+        perms = card.get("permissions") or {}
+        trs = perms.get("transitions")
+        need_comment = code in ("APPROVAL", "WAITING_PARTS", "REFUSED")
+        if isinstance(trs, list):
+            t = next((x for x in trs if x.get("to") == code), None)
+            if not t:
+                can = ", ".join(f"«{x.get('label') or FS_LABEL.get(x.get('to'), x.get('to'))}»" for x in trs)
+                return {"say": f"Из статуса «{FS_LABEL.get(cur, cur)}» заказ {num} нельзя перевести в «{label}»."
+                               + (f" Можно: {can}." if can else "")}
+            if t.get("blockers"):
+                return {"say": "Не получится: " + "; ".join(str(b).rstrip(".") for b in t["blockers"]) + "."}
+            need_comment = bool(t.get("commentRequired", need_comment))
+        d = {"what": "status", "id": self.oid(o), "num": num, "to": code, "status": label, "from": cur,
+             "idem": str(uuid.uuid4())}
+        if need_comment:
+            return {"need_comment": d, "q": f"Для статуса «{label}» нужен комментарий. Скажи, какой."}
+        return {"confirm": d, "q": self.status_question(d)}
+
+    @staticmethod
+    def status_question(d):
+        c = f" Комментарий: «{d['comment']}»." if d.get("comment") else ""
+        if d["to"] == "ISSUED":
+            return f"Выдать заказ {d['num']} клиенту? Это нельзя отменить.{c} Скажи «да» или «нет»."
+        return f"Сменить статус заказа {d['num']} на «{d['status']}»?{c} Скажи «да» или «нет»."
+
+    def plan_update(self, o, field, value):
+        num = self.num(o)
+        if field == "manager_notes":
+            d = {"what": "comment", "id": self.oid(o), "num": num, "text": value}
+            return {"confirm": d, "q": f"Добавить к заказу {num} комментарий «{value}»? Скажи «да» или «нет»."}
+        names = {"malfunction": "неисправность", "estimated_price": "сумму", "diagnosis": "диагноз"}
+        api = {"malfunction": "reportedProblem", "estimated_price": "estimatedPrice", "diagnosis": "diagnosis"}[field]
+        send = value
+        if field == "estimated_price":
+            value = digits(value)
+            if not value:
+                return {"say": "Не понял сумму."}
+            send = int(value) * 100
+        d = {"what": "update", "id": self.oid(o), "num": num, "fields": {api: send}}
+        return {"confirm": d, "q": f"Изменить в заказе {num} {names[field]} на «{value}»? Скажи «да» или «нет»."}
+
+    def apply(self, d):
+        w = d["what"]
+        if w == "status":
+            body = {"to": d["to"], "expectedFrom": d.get("from")}
+            if d.get("comment"):
+                body["comment"] = d["comment"][:2000]
+            self._req("POST", f"/orders/{d['id']}/status", body=body, idem=d.get("idem"))
+            return f"Готово, статус заказа {d['num']}: «{d['status']}»."
+        if w == "update":
+            for attempt in (1, 2):
+                card = self.get(d["id"])
+                try:
+                    self._req("PATCH", f"/orders/{d['id']}", body={"version": card.get("version"), **d["fields"]})
+                    break
+                except CrmError as e:
+                    if e.code != "VERSION_CONFLICT" or attempt == 2:
+                        raise
+            return f"Готово, заказ {d['num']} изменён."
+        if w == "comment":
+            self._req("POST", f"/orders/{d['id']}/comments", body={"text": d["text"]})
+            return f"Готово, комментарий к заказу {d['num']} добавлен."
+        if w == "create":
+            brand, model, cat = device_guess(d["model"])
+            body = {"client": {"fullName": d["name"], "phone": d["phone"][-10:] if len(d["phone"]) >= 10 else d["phone"]},
+                    "device": {"category": cat, "brand": brand, "model": model},
+                    "reportedProblem": d["malfunction"], "comment": "Принят голосовым ассистентом Каспер"}
+            r = self._req("POST", "/orders", body=body, idem=d.get("idem") or str(uuid.uuid4()))
+            return f"Готово, заказ создан. Номер {self.num(r)}."
+        return "Готово."
+
 
 # ================================================================ разбор фраз
 SYS_RO = re.compile(r"\b(ро ?апп?\w*|рио ?апп?\w*|ро апп|ro ?app|ремонлайн\w*|роап\w*)\b")
-SYS_FS = re.compile(r"\b(френдс\w*|френд\w* сервис\w*|friends|своей системе|своя система|моей системе)\b")
+SYS_FS = re.compile(r"\b((?:френдс|фрэндс|френдз|френд|friends?)\w*(?:\s+(?:сервис\w*|service))?"
+                    r"|своей системе|своя система|моей системе)\b")
 ORDER = r"(?:заказ\w*|заявк\w*|ремонт\w*|замовлен\w*)"
 
 
@@ -335,6 +744,9 @@ def parse(t, raw):
     m = re.search(r"(?:смени|поменяй|измени|поставь|установи)\s+статус\s+(?:на|в)\s+(.+)$", t3)
     if m:
         return "status", {"system": system, "number": None, "status": m.group(1)}
+    m = re.search(r"(?:выдай|выдать|выдаём|выдаем)\s+(?:клиенту\s+)?" + ORDER + r"\s+(?:номер\s+)?(\d+)", t3)
+    if m:
+        return "status", {"system": system, "number": m.group(1), "status": "выдан"}
 
     # комментарий
     m = re.search(r"(?:добавь|напиши|оставь)\s+комментари\w*\s+(?:к|в|до)?\s*" + ORDER +
@@ -344,11 +756,12 @@ def parse(t, raw):
 
     # изменение полей
     m = re.search(r"(?:измени|поменяй|исправь|обнови)\s+(?:в\s+)?" + ORDER + r"\s+(?:номер\s+)?(\d+)\s+"
-                  r"(неисправност\w*|поломк\w*|проблем\w*|заметк\w*|примечани\w*|цен\w*|стоимост\w*|сумм\w*)\s+(?:на\s+)?(.+)$", t3)
+                  r"(неисправност\w*|поломк\w*|проблем\w*|диагноз\w*|заметк\w*|примечани\w*|цен\w*|стоимост\w*|сумм\w*)\s+(?:на\s+)?(.+)$", t3)
     if m:
         field = m.group(2)
         key = "malfunction" if re.match(r"(неиспр|полом|пробл)", field) else (
-            "estimated_price" if re.match(r"(цен|стоим|сумм)", field) else "manager_notes")
+            "estimated_price" if re.match(r"(цен|стоим|сумм)", field) else (
+                "diagnosis" if field.startswith("диагноз") else "manager_notes"))
         return "update", {"system": system, "number": m.group(1), "field": key, "value": m.group(3)}
 
     # создание

@@ -36,14 +36,18 @@ jobs:
           M=dist/Kasper/models
           mkdir -p $M
           curl -fsSL -o vru.zip https://alphacephei.com/vosk/models/vosk-model-small-ru-0.22.zip
-          unzip -q vru.zip && mv vosk-model-small-ru-0.22 $M/vosk-ru
+          python -m zipfile -e vru.zip .
+          mv vosk-model-small-ru-0.22 $M/vosk-ru
           curl -fsSL -o vuk.zip https://alphacephei.com/vosk/models/vosk-model-small-uk-v3-small.zip
-          unzip -q vuk.zip && mv vosk-model-small-uk-v3-small $M/vosk-uk
+          python -m zipfile -e vuk.zip .
+          mv vosk-model-small-uk-v3-small $M/vosk-uk
           B=https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models
           curl -fsSL -o tru.tar.bz2 $B/vits-piper-ru_RU-ruslan-medium.tar.bz2
-          tar xjf tru.tar.bz2 && mv vits-piper-ru_RU-ruslan-medium $M/voice-ru
+          tar xjf tru.tar.bz2
+          mv vits-piper-ru_RU-ruslan-medium $M/voice-ru
           curl -fsSL -o tuk.tar.bz2 $B/vits-piper-uk_UA-ukrainian_tts-medium.tar.bz2
-          tar xjf tuk.tar.bz2 && mv vits-piper-uk_UA-ukrainian_tts-medium $M/voice-uk
+          tar xjf tuk.tar.bz2
+          mv vits-piper-uk_UA-ukrainian_tts-medium $M/voice-uk
           ls $M/*
           grep -o '"speaker_id_map"[^}]*}' $M/voice-uk/*.json || true
 

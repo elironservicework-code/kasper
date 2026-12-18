@@ -391,8 +391,44 @@ def plan(text, last_undo=None, lang="ru"):
                     if key == "desktop" else f"Создать папку «{name}» в {FOLDER_NAMES[key]}?",
                     undo=lambda: os.rmdir(path))
 
+    # --- закрыть окно / программу ---
+    if re.fullmatch(r"(закрой|закрыть|сверни)\s+(это|это окно|окно|текущее окно|активное окно)", t):
+        if t.startswith("сверни"):
+            return Plan("open", "Сворачиваю.", lambda: _hotkey(0x5B, 0x28))
+        return Plan("open", "Закрываю окно.", lambda: _hotkey(0x12, 0x73))
+    m = re.match(r"^(?:закрой|закрыть|заверши|завершить|выключи|выйди из|вийди з|закрий)\s+"
+                 r"(?:программу\s+|приложение\s+|програму\s+|застосунок\s+)?(.+)$", t)
+    if m and not re.search(r"компьютер|комп.ютер|звук|свет|музык|фонар|будильник|таймер|напоминан|заказ", t):
+        what = m.group(1).strip()
+        proc = find_process(what)
+        if proc:
+            return Plan("open", f"Закрываю {what}.", lambda: close_process(proc))
+        return Plan("open", f"Не вижу запущенной программы «{what}».")
+
+    # --- диски и любые папки ---
+    m = re.fullmatch(r"(?:открой|покажи|зайди в|зайди на|перейди в)\s+(?:локальный\s+)?диск\s+([a-zа-я])", t)
+    if m:
+        letter = DRIVE_LETTERS.get(m.group(1), m.group(1)).upper()
+        path = letter + ":\\"
+        if not os.path.exists(path):
+            return Plan("open", f"Диска {letter} на этом компьютере нет.")
+        return Plan("open", f"Открываю диск {letter}.", lambda: open_path(path))
+    m = re.fullmatch(r"(?:открой|покажи|зайди в|перейди в)\s+(?:папку\s+|папка\s+)?(документы|мои документы|"
+                     r"изображения|картинки|фото|фотографии|музыку|музыка|видео)", t)
+    if m:
+        path = special_folder(m.group(1))
+        if path:
+            return Plan("open", "Открываю.", lambda: open_path(path))
+    m = re.match(r"^(?:открой|покажи|зайди в|перейди в)\s+папку\s+(.+)$", t)
+    if m:
+        path = find_folder(m.group(1))
+        if path:
+            return Plan("open", f"Открываю папку {os.path.basename(path.rstrip(os.sep)) or path}.",
+                        lambda: open_path(path))
+        return Plan("open", f"Не нашёл папку «{m.group(1)}».")
+
     # --- открыть сайт или файл ---
-    m = re.match(r"^(?:открой|запусти|покажи)\s+(.+)$", t)
+    m = re.match(r"^(?:открой|запусти|покажи|зайди в)\s+(.+)$", t)
     if m:
         what = m.group(1)
         url = _site_url(what)
@@ -413,6 +449,9 @@ def plan(text, last_undo=None, lang="ru"):
         if found:
             ppath, pname = found
             return Plan("open", f"Открываю {pname}.", lambda: open_path(ppath))
+        path = find_folder(what, strict=True)
+        if path:
+            return Plan("open", f"Открываю папку {os.path.basename(path.rstrip(os.sep))}.", lambda: open_path(path))
         return None  # пусть сервер попробует понять
     return None
 
@@ -476,7 +515,173 @@ def find_program(spoken):
             score = max(score, 0.75)
         if score > best_score:
             best, best_score = (path, name), score
+    if best_score >= 0.6:
+        return best
+    # приложения из Microsoft Store (Калькулятор, Фото, Параметры и т. п.)
+    for name, appid in _store_apps():
+        n = name.lower()
+        score = difflib.SequenceMatcher(None, target, n).ratio()
+        if target in n.split() or n.startswith(target) or q in n:
+            score = max(score, 0.9)
+        if score > best_score:
+            best, best_score = ("shell:AppsFolder\\" + appid, name), score
     return best if best_score >= 0.6 else None
+
+
+_store_cache = {"t": 0, "items": []}
+
+
+def _store_apps():
+    """Список всех приложений меню Пуск (включая Store) через PowerShell, кэш на 10 минут."""
+    import time
+    if sys.platform != "win32":
+        return []
+    if time.time() - _store_cache["t"] < 600:
+        return _store_cache["items"]
+    items = []
+    try:
+        out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                              "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+                              "Get-StartApps | ForEach-Object { $_.Name + \"`t\" + $_.AppID }"],
+                             capture_output=True, timeout=15, creationflags=0x08000000)
+        for line in out.stdout.decode("utf-8", "replace").splitlines():
+            if "\t" in line:
+                name, appid = line.split("\t", 1)
+                items.append((name.strip(), appid.strip()))
+    except Exception:
+        pass
+    _store_cache.update(t=time.time(), items=items)
+    return items
+
+
+# ------------------------------------------------------------------ закрытие программ
+PROC_ALIASES = {
+    "хром": "chrome", "гугл хром": "chrome", "браузер": "chrome", "chrome": "chrome", "гугл": "chrome",
+    "ворд": "winword", "word": "winword", "эксель": "excel", "ексель": "excel", "excel": "excel",
+    "поверпоинт": "powerpnt", "пауэрпоинт": "powerpnt", "аутлук": "outlook", "телеграм": "telegram",
+    "телеграмм": "telegram", "вайбер": "viber", "скайп": "skype", "зум": "zoom", "тимс": "teams",
+    "дискорд": "discord", "стим": "steam", "спотифай": "spotify", "фотошоп": "photoshop",
+    "энидеск": "anydesk", "эни деск": "anydesk", "тимвьювер": "teamviewer", "файрфокс": "firefox",
+    "опера": "opera", "едж": "msedge", "эдж": "msedge", "блокнот": "notepad", "калькулятор": "calculatorapp",
+    "пейнт": "mspaint", "диспетчер задач": "taskmgr", "вэ эс код": "code", "акробат": "acrobat",
+    "проигрыватель": "wmplayer", "медиаплеер": "wmplayer", "вэлси": "vlc", "влц": "vlc",
+}
+PROTECTED = {"explorer", "svchost", "winlogon", "csrss", "lsass", "system", "dwm", "services", "smss",
+             "wininit", "kasper", "fontdrvhost", "spoolsv", "registry", "audiodg", "sihost", "ctfmon"}
+
+
+def _running():
+    out = subprocess.run(["tasklist", "/fo", "csv", "/nh"], capture_output=True, timeout=10,
+                         creationflags=0x08000000)
+    names = set()
+    for line in out.stdout.decode("cp866", "replace").splitlines():
+        if line.startswith('"'):
+            names.add(line.split('","')[0].strip('"'))
+    return names
+
+
+def find_process(spoken):
+    """«хром» → «chrome.exe», если такая программа запущена."""
+    if sys.platform != "win32":
+        return None
+    q = norm(spoken)
+    target = PROC_ALIASES.get(q) or translit(q).replace(" ", "")
+    best, best_score = None, 0.0
+    for name in _running():
+        base = name.lower()[:-4] if name.lower().endswith(".exe") else name.lower()
+        if base in PROTECTED:
+            continue
+        score = difflib.SequenceMatcher(None, target, base).ratio()
+        if base == target or base.startswith(target) or (len(target) >= 4 and target in base):
+            score = max(score, 0.95)
+        if score > best_score:
+            best, best_score = name, score
+    return best if best_score >= 0.7 else None
+
+
+def close_process(name):
+    """Закрывает программу так же, как крестик: она сама спросит, сохранить ли файлы."""
+    subprocess.run(["taskkill", "/IM", name], capture_output=True, timeout=10, creationflags=0x08000000)
+
+
+def _hotkey(*vks):
+    import ctypes
+    for vk in vks:
+        ctypes.windll.user32.keybd_event(vk, 0, 0, 0)
+    for vk in reversed(vks):
+        ctypes.windll.user32.keybd_event(vk, 0, 2, 0)
+
+
+# ------------------------------------------------------------------ любые папки
+DRIVE_LETTERS = {"с": "c", "д": "d", "е": "e", "ф": "f", "г": "g", "ц": "c", "де": "d", "це": "c", "ди": "d"}
+SPECIAL = {"документы": "FDD39AD0-238F-46AF-ADB4-6C85480369C7", "мои документы": "FDD39AD0-238F-46AF-ADB4-6C85480369C7",
+           "изображения": "33E28130-4E1E-4676-835A-98395C3BC3BB", "картинки": "33E28130-4E1E-4676-835A-98395C3BC3BB",
+           "фото": "33E28130-4E1E-4676-835A-98395C3BC3BB", "фотографии": "33E28130-4E1E-4676-835A-98395C3BC3BB",
+           "музыку": "4BD8D571-6D19-48D3-BE97-422220080E43", "музыка": "4BD8D571-6D19-48D3-BE97-422220080E43",
+           "видео": "18989B1D-99B5-455B-841C-AB7C74E4DDFC"}
+
+
+def special_folder(word):
+    g = SPECIAL.get(word)
+    return _known_folder(g) if g else None
+
+
+_folder_cache = {"t": 0, "items": []}
+SKIP_DIRS = {"windows", "program files", "program files (x86)", "programdata", "appdata", "$recycle.bin",
+             "system volume information", "node_modules", ".git", "__pycache__", "winsxs", "recovery"}
+
+
+def _folder_index():
+    """Все папки (до 4 уровней) в профиле пользователя и на всех дисках. Кэш на 5 минут."""
+    import string
+    import time
+    if time.time() - _folder_cache["t"] < 300 and _folder_cache["items"]:
+        return _folder_cache["items"]
+    roots = [os.path.expanduser("~")]
+    if sys.platform == "win32":
+        roots += [f"{d}:\\" for d in string.ascii_uppercase if os.path.exists(f"{d}:\\")]
+    items, seen, t0 = [], set(), time.time()
+    for root in roots:
+        base_depth = root.rstrip("\\/").count(os.sep)
+        for dp, dirs, _ in os.walk(root):
+            if time.time() - t0 > 6 or len(items) > 60000:
+                break
+            depth = dp.rstrip("\\/").count(os.sep) - base_depth
+            dirs[:] = [d for d in dirs if d.lower() not in SKIP_DIRS and not d.startswith((".", "$"))]
+            if depth >= 4:
+                dirs[:] = []
+            for d in dirs:
+                full = os.path.join(dp, d)
+                key = full.lower()
+                if key not in seen:
+                    seen.add(key)
+                    items.append((d, full))
+    _folder_cache.update(t=time.time(), items=items)
+    return items
+
+
+def find_folder(spoken, strict=False):
+    """«папку отчёты 2024» → путь к самой похожей папке на компьютере."""
+    q = norm(spoken)
+    q = re.sub(r"^(папку|папка|теку)\s+", "", q)
+    q = re.sub(r"\s+(на|в)\s+(диске|диск)\s+\w$", "", q)
+    if not q:
+        return None
+    alts = {q, translit(q)}
+    best, best_score = None, 0.0
+    for name, path in _folder_index():
+        n = _clean_name(name)
+        for a in alts:
+            score = difflib.SequenceMatcher(None, a, n).ratio()
+            if n == a:
+                score = 1.0
+            elif a in n.split() or n.startswith(a):
+                score = max(score, 0.85)
+            # ближе к корню — чуть выше
+            score -= 0.01 * path.count(os.sep)
+            if score > best_score:
+                best, best_score = path, score
+    return best if best_score >= (0.8 if strict else 0.6) else None
 
 
 def _key(vk, times=1):

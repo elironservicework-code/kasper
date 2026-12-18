@@ -35,6 +35,18 @@ class Prefs(ctx: Context) {
     var enabled: Boolean
         get() = sp.getBoolean("enabled", false)
         set(v) = sp.edit().putBoolean("enabled", v).apply()
+    /** Язык, на котором чаще говорят: "ru" или "uk". */
+    var lang: String
+        get() = sp.getString("lang", "ru") ?: "ru"
+        set(v) = sp.edit().putString("lang", v).apply()
+    /** Будильники и таймеры (JSON). */
+    var alarms: String
+        get() = sp.getString("alarms", "[]") ?: "[]"
+        set(v) = sp.edit().putString("alarms", v).apply()
+    /** Распознавать команды через Google (точнее). */
+    var google: Boolean
+        get() = sp.getBoolean("google", true)
+        set(v) = sp.edit().putBoolean("google", v).apply()
 }
 
 /** Связь с мозгом Каспера на телефоне-сервере. */
@@ -123,7 +135,7 @@ object Wol {
     }
 }
 
-/** Распаковка русской модели распознавания речи из приложения в память телефона. */
+/** Распаковка моделей (распознавание и голоса) из приложения в память телефона. */
 object ModelInstaller {
     private const val ASSET = "models"
 

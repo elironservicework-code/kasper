@@ -160,15 +160,20 @@ class LLMBusy(Exception):
 
 
 class Gemini:
+    # Как отключить долгое «обдумывание» у разных поколений моделей (пробуем по очереди).
+    THINK_MODES = ({"thinkingLevel": "minimal"}, {"thinkingBudget": 0}, None)
+
     def __init__(self):
         self.cool_until = 0.0
         self.last_error = ""
+        self.think_mode = 0
+        self.last_ms = 0
 
     def available(self, cfg):
         return bool(cfg.get("gemini_api_key")) and time.time() >= self.cool_until
 
-    def ask(self, cfg, history, prompt, lang="ru"):
-        if lang == "uk":
+    def ask(self, cfg, history, prompt, lang="ru", system=None):
+        if lang == "uk" and system is None:
             prompt = prompt + "\n(Відповідай українською.)"
         if not cfg.get("gemini_api_key"):
             raise LLMBusy("no key")
@@ -178,28 +183,41 @@ class Gemini:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         contents = [{"role": r, "parts": [{"text": t}]} for r, t in history]
         contents.append({"role": "user", "parts": [{"text": prompt}]})
-        # Новые модели не принимают temperature/top_p — оставляем только самое необходимое.
-        body = {
-            "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-            "contents": contents,
-        }
-        try:
-            raw = _post(url, body, headers={"x-goog-api-key": cfg["gemini_api_key"]}, as_json=True)
-        except urllib.error.HTTPError as e:
+        t0 = time.time()
+        while True:
+            # Новые модели не принимают temperature/top_p — оставляем только самое необходимое.
+            body = {
+                "system_instruction": {"parts": [{"text": system or SYSTEM_PROMPT}]},
+                "contents": contents,
+            }
+            mode = self.THINK_MODES[self.think_mode]
+            if mode:
+                body["generationConfig"] = {"thinkingConfig": mode}
             try:
-                detail = e.read().decode("utf-8", "replace")[:300]
-            except Exception:
-                detail = ""
-            self.last_error = f"HTTP {e.code}: {detail}"
-            log.warning("Gemini: %s", self.last_error)
-            if e.code in (429, 500, 502, 503, 504):
-                self.cool_until = time.time() + 300
-            raise LLMBusy(f"http {e.code}")
-        except Exception as e:
-            self.last_error = str(e)[:300]
-            log.warning("Gemini: %s", self.last_error)
-            self.cool_until = time.time() + 60
-            raise LLMBusy(str(e))
+                raw = _post(url, body, headers={"x-goog-api-key": cfg["gemini_api_key"]}, as_json=True)
+                break
+            except urllib.error.HTTPError as e:
+                try:
+                    detail = e.read().decode("utf-8", "replace")[:300]
+                except Exception:
+                    detail = ""
+                if (e.code == 400 and mode and self.think_mode < len(self.THINK_MODES) - 1
+                        and re.search(r"think|unknown name|invalid json", detail, re.I)):
+                    # модель не знает такую настройку — пробуем следующую
+                    log.info("Gemini: настройка %s не подошла, пробую другую", mode)
+                    self.think_mode += 1
+                    continue
+                self.last_error = f"HTTP {e.code}: {detail}"
+                log.warning("Gemini: %s", self.last_error)
+                if e.code in (429, 500, 502, 503, 504):
+                    self.cool_until = time.time() + (60 if e.code != 429 else 300)
+                raise LLMBusy(f"http {e.code}")
+            except Exception as e:
+                self.last_error = str(e)[:300]
+                log.warning("Gemini: %s", self.last_error)
+                self.cool_until = time.time() + 60
+                raise LLMBusy(str(e))
+        self.last_ms = int((time.time() - t0) * 1000)
         data = json.loads(raw)
         parts = (data.get("candidates") or [{}])[0].get("content", {}).get("parts", [])
         text = " ".join(p.get("text", "") for p in parts if not p.get("thought")).strip()

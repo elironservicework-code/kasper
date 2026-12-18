@@ -206,7 +206,10 @@ class Gemini:
                 "system_instruction": {"parts": [{"text": system or SYSTEM_PROMPT}]},
                 "contents": contents,
             }
-            mode = self.THINK_MODES[self.think_mode]
+            if not isinstance(self.think_mode, dict):
+                self.think_mode = {}
+            tm = self.think_mode.get(model, 0)
+            mode = self.THINK_MODES[tm]
             if mode:
                 body["generationConfig"] = {"thinkingConfig": mode}
             try:
@@ -217,11 +220,10 @@ class Gemini:
                     detail = e.read().decode("utf-8", "replace")[:300]
                 except Exception:
                     detail = ""
-                if (e.code == 400 and mode and self.think_mode < len(self.THINK_MODES) - 1
-                        and re.search(r"think|unknown name|invalid json", detail, re.I)):
-                    # модель не знает такую настройку — пробуем следующую
-                    log.info("Gemini: настройка %s не подошла, пробую другую", mode)
-                    self.think_mode += 1
+                if e.code == 400 and mode and tm < len(self.THINK_MODES) - 1:
+                    # модель не знает такую настройку «обдумывания» — пробуем следующую (у каждой модели своя)
+                    log.info("Gemini %s: настройка %s не подошла, пробую другую", model, mode)
+                    self.think_mode[model] = tm + 1
                     continue
                 self.last_error = f"{model} HTTP {e.code}: {detail}"
                 log.warning("Gemini: %s", self.last_error)

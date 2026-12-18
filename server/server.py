@@ -24,8 +24,9 @@ from storage import Storage      # noqa: E402
 import config as kcfg            # noqa: E402
 from rutext import normalize     # noqa: E402
 import lang_uk                   # noqa: E402
+import devices                   # noqa: E402
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 ALLOWED_NETS = [ipaddress.ip_network(n) for n in (
     "127.0.0.0/8", "::1/128", "100.64.0.0/10", "fd7a:115c:a1e0::/48")]
 MAX_BODY = 16 * 1024
@@ -103,6 +104,7 @@ class Handler(BaseHTTPRequestHandler):
                                     "llm_error": self.server.brain.llm.last_error})
         if u.path == "/api/reminders/due":
             device = (qs.get("device", ["unknown"])[0])[:40]
+            self.server.known[device] = time.time()
             items = self.server.brain.due_reminders(device)
             for it in items:
                 it["lang"] = "uk" if lang_uk.looks_ukrainian(it.get("text")) else "ru"
@@ -114,6 +116,7 @@ class Handler(BaseHTTPRequestHandler):
             device = (qs.get("device", ["unknown"])[0])[:40]
             seen = self.server.seen.setdefault(device, [0, 0])
             seen[0] = time.time()
+            self.server.known[device] = time.time()
             items = self.server.inbox.pop(device, [])
             return self._send(200, {"items": items})
         if u.path == "/api/pair/poll":
@@ -141,21 +144,56 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/ask":
             text = str(body.get("text") or "")[:1000]
             lang = "uk" if body.get("lang") == "uk" else "ru"
-            # Если «Каспер» одновременно услышали телефон и компьютер — отвечает только один.
+            # Если «Каспер» одновременно услышали несколько устройств — отвечает только одно.
+            # Если в фразе названо устройство («…на домашнем ноутбуке») — отвечает и выполняет оно.
+            cfg = kcfg.get()
+            known = self.server.known
+            target, ttext = devices.find_target(text, cfg)
+            if target == device or target not in known:
+                target = target if target == device else None
             norm = normalize(text).replace("каспер", "").strip()
             now = time.time()
+            known[device] = now
             recent = self.server.recent
             for k in [k for k, v in recent.items() if now - v[1] > 10]:
                 recent.pop(k, None)
             prev = recent.get(norm)
-            if norm and prev and prev[0] != device and now - prev[1] < 4:
-                return self._send(200, {"say": "", "intent": "duplicate", "silent": True,
-                                        "expect_reply": False, "action": None})
-            recent[norm] = (device, now)
+            silent = {"say": "", "intent": "duplicate", "silent": True, "expect_reply": False, "action": None}
+            if target and target != device:
+                if prev and prev[0] == target and now - prev[1] < 6:
+                    return self._send(200, silent)
+                recent[norm] = (device, now)
+                if now - known.get(target, 0) < 40:
+                    # названное устройство на связи — даём ему шанс ответить самому
+                    for _ in range(8):
+                        time.sleep(0.2)
+                        p = recent.get(norm)
+                        if p and p[0] == target:
+                            return self._send(200, silent)
+            elif target == device:
+                recent[norm] = (device, now)
+            else:
+                if norm and prev and prev[0] != device and now - prev[1] < 4:
+                    return self._send(200, silent)
+                recent[norm] = (device, now)
             if device.startswith("pc"):
                 self.server.seen.setdefault(device, [0, 0])[1] = now
+            brain = self.server.brain
             try:
-                res = self.server.brain.handle(text, device, lang)
+                if target and target != device:
+                    # выполняем от имени названного устройства, ответ говорит то, что услышало
+                    before = brain.pending.get(target)
+                    res = brain.handle(ttext, target, lang)
+                    after = brain.pending.get(target)
+                    if after is not None and after is not before:
+                        brain.pending[device] = brain.pending.pop(target)
+                    a = res.get("action")
+                    if a and a.get("type") != "lang":
+                        self.server.inbox.setdefault(target, []).append(a)
+                        res["action"] = None
+                    res["say"] = f"{devices.name_of(target, cfg)}: {res.get('say', '')}"
+                else:
+                    res = brain.handle(ttext if target else text, device, lang)
             except Exception:
                 logging.getLogger("kasper").exception("ошибка обработки")
                 res = {"say": "Что-то пошло не так. Попробуй ещё раз.", "intent": "error",
@@ -253,6 +291,8 @@ def main():
     srv.brain = Brain(store, kcfg.get)
     srv.pairs = {}
     srv.recent = {}
+    srv.known = {}    # устройство -> когда последний раз выходило на связь
+    srv.brain.known = srv.known
     srv.inbox = {}    # устройство -> команды для него
     srv.seen = {}     # компьютер -> [когда последний раз спрашивал входящие, когда говорили с ним]
 

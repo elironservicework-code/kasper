@@ -53,6 +53,12 @@ jobs:
           Get-ChildItem dist\Kasper\_internal -Filter *.dll | Select-Object -ExpandProperty Name
           Write-Output "--- vosk"
           Get-ChildItem dist\Kasper\_internal\vosk | Select-Object -ExpandProperty Name
+          Write-Output "--- model"
+          Get-ChildItem -Recurse dist\Kasper\models\vosk-ru | Select-Object FullName, Length | Format-Table -AutoSize | Out-String -Width 300
+
+      - name: Vosk check (plain Python)
+        continue-on-error: true
+        run: python -c "import vosk; vosk.SetLogLevel(0); m = vosk.Model(r'dist/Kasper/models/vosk-ru'); print('VOSK RU OK'); m2 = vosk.Model(r'dist/Kasper/models/vosk-uk'); print('VOSK UK OK')"
 
       - name: Self-test
         shell: pwsh

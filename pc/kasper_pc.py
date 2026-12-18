@@ -15,6 +15,14 @@ import time
 import urllib.error
 import urllib.request
 
+# В оконном режиме у программы нет консоли: даём «пустую», чтобы библиотеки не падали при выводе.
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
+os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+
 APP = "Каспер"
 DEVICE = "pc-" + socket.gethostname().lower()[:30]
 BASE_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))

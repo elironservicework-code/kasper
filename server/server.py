@@ -25,7 +25,7 @@ import config as kcfg            # noqa: E402
 from rutext import normalize     # noqa: E402
 import lang_uk                   # noqa: E402
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 ALLOWED_NETS = [ipaddress.ip_network(n) for n in (
     "127.0.0.0/8", "::1/128", "100.64.0.0/10", "fd7a:115c:a1e0::/48")]
 MAX_BODY = 16 * 1024
@@ -107,6 +107,13 @@ class Handler(BaseHTTPRequestHandler):
                 if it["lang"] == "uk":
                     it["say"] = lang_uk.to_uk(it["say"])
             return self._send(200, {"items": items})
+        if u.path == "/api/inbox":
+            # компьютер забирает команды, которые ему передали с телефона
+            device = (qs.get("device", ["unknown"])[0])[:40]
+            seen = self.server.seen.setdefault(device, [0, 0])
+            seen[0] = time.time()
+            items = self.server.inbox.pop(device, [])
+            return self._send(200, {"items": items})
         if u.path == "/api/pair/poll":
             code = qs.get("code", [""])[0]
             p = self.server.pairs.get(code)
@@ -143,15 +150,19 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"say": "", "intent": "duplicate", "silent": True,
                                         "expect_reply": False, "action": None})
             recent[norm] = (device, now)
+            if device.startswith("pc"):
+                self.server.seen.setdefault(device, [0, 0])[1] = now
             try:
                 res = self.server.brain.handle(text, device, lang)
             except Exception:
                 logging.getLogger("kasper").exception("ошибка обработки")
                 res = {"say": "Что-то пошло не так. Попробуй ещё раз.", "intent": "error",
                        "expect_reply": False, "action": None}
-            if lang == "uk":
+            out_lang = res.get("lang") or lang
+            if out_lang == "uk" and not res.get("raw"):
                 res["say"] = lang_uk.to_uk(res["say"])
-            res["lang"] = lang
+            res["lang"] = out_lang
+            res.pop("raw", None)
             return self._send(200, res)
         if u.path == "/api/pair/start":
             pairs = self.server.pairs
@@ -212,6 +223,21 @@ def main():
     srv.brain = Brain(store, kcfg.get)
     srv.pairs = {}
     srv.recent = {}
+    srv.inbox = {}    # устройство -> команды для него
+    srv.seen = {}     # компьютер -> [когда последний раз спрашивал входящие, когда говорили с ним]
+
+    def send_to_pc(action):
+        now = time.time()
+        online = [d for d, (poll, _) in srv.seen.items() if d.startswith("pc") and now - poll < 30]
+        if not online:
+            return 0
+        if action.get("cmd") != "lock" and len(online) > 1:
+            online = [max(online, key=lambda d: srv.seen[d][1])]   # тот, с которым говорили последним
+        for d in online:
+            srv.inbox.setdefault(d, []).append(action)
+        return len(online)
+
+    srv.brain.send_to_pc = send_to_pc
     logging.getLogger("kasper").info("Каспер %s запущен на порту %s", VERSION, cfg.get("port"))
     srv.serve_forever()
 

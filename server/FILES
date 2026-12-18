@@ -3,5 +3,6 @@ services.py
 brain.py
 lang_uk.py
 skills.py
+crm.py
 page.html
 update.sh

@@ -184,7 +184,7 @@ class Gemini:
         out = [m for m in dict.fromkeys([main, self.FALLBACK_MODEL]) if cool.get(m, 0) <= now]
         return out
 
-    def ask(self, cfg, history, prompt, lang="ru", system=None):
+    def ask(self, cfg, history, prompt, lang="ru", system=None, extra=None):
         if lang == "uk" and system is None:
             prompt = prompt + "\n(Відповідай українською.)"
         if not cfg.get("gemini_api_key"):
@@ -206,7 +206,7 @@ class Gemini:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             # Новые модели не принимают temperature/top_p — оставляем только самое необходимое.
             body = {
-                "system_instruction": {"parts": [{"text": system or SYSTEM_PROMPT}]},
+                "system_instruction": {"parts": [{"text": (system or SYSTEM_PROMPT) + ("\n\n" + extra if extra else "")}]},
                 "contents": contents,
             }
             if not isinstance(self.think_mode, dict):

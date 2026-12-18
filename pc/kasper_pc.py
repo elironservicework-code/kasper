@@ -59,6 +59,8 @@ _preload_vosk_runtime()
 import actions  # noqa: E402
 
 WAKE_RE = re.compile(r"касп[еэи]р\S*")
+NAME_HINT_RE = re.compile(r"(назов|назв|переимену|перейменуй|дай (имя|название|назву)|присвой|называется|називається)"
+                          r".{0,25}(устройств|пристр|компь?ютер|комп.?ютер|ноутбук|ноут\b|пк\b)")
 WAKE_ANY_RE = re.compile(r"(касп[еэиі]р\w*|kasper\w*|casper\w*|гаспер\w*)", re.I)
 YES = {"да", "ага", "конечно", "давай", "подтверждаю", "выполняй", "угу", "да да", "делай",
        "так", "звісно", "авжеж", "підтверджую", "виконуй", "так так"}
@@ -505,7 +507,8 @@ class Kasper:
         self.ui.show(f"Ты: {text}")
         self.ui.status("Думаю…")
         try:
-            p = actions.plan(text, self.last_undo, lang)
+            # «назови этот компьютер …» — это имя для Каспера, а не переименование файла
+            p = None if NAME_HINT_RE.search(text.lower()) else actions.plan(text, self.last_undo, lang)
         except Exception:
             log.exception("разбор команды")
             p = None
@@ -735,6 +738,18 @@ class UI:
         self.text_in.bind("<Return>", lambda e: self.send_text())
         tk.Button(row, text="Отправить", command=self.send_text).pack(side="left", padx=(6, 0))
 
+        tk.Label(f, text="Имя этого компьютера для Каспера (например: Домашний ноутбук):",
+                 font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(12, 0))
+        row3 = tk.Frame(f)
+        row3.pack(fill="x")
+        self.name_in = tk.Entry(row3, font=("Segoe UI", 11))
+        self.name_in.pack(side="left", fill="x", expand=True)
+        self.name_in.bind("<Return>", lambda e: self.set_name())
+        tk.Button(row3, text="Сохранить имя", command=self.set_name).pack(side="left", padx=(6, 0))
+        self.name_var = tk.StringVar(value="")
+        tk.Label(f, textvariable=self.name_var, font=("Segoe UI", 10), wraplength=420,
+                 justify="left", fg="#1a5fd1").pack(anchor="w")
+
         tk.Label(f, text="Подключение к серверу:", font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(12, 0))
         row2 = tk.Frame(f)
         row2.pack(fill="x")
@@ -820,6 +835,41 @@ class UI:
             return
         self.text_in.delete(0, "end")
         threading.Thread(target=self.k.handle, args=(t, False), daemon=True).start()
+
+    def set_name(self):
+        """Имя для обращения: «Каспер, сделай тише на домашнем ноутбуке». Имя Windows не меняется."""
+        name = self.name_in.get().strip()
+        if not name or not self.k:
+            return
+        if not self.k.cfg.get("base"):
+            self.name_var.set("Сначала подключи компьютер к серверу.")
+            return
+        self.name_var.set("Сохраняю…")
+
+        def go():
+            try:
+                r = self.k.server.ask("назови это устройство " + name, "ru")
+                say = r.get("say", "")
+                self.later(lambda: self.name_var.set(say or "Готово."))
+                if r.get("intent") == "name_set":
+                    self.later(lambda: self.name_in.delete(0, "end"))
+            except Exception as e:
+                msg = f"Не получилось: {e}"
+                self.later(lambda: self.name_var.set(msg))
+        threading.Thread(target=go, daemon=True).start()
+
+    def show_name(self):
+        """Показывает текущее имя компьютера для Каспера."""
+        def go():
+            try:
+                r = self.k.server.ask("как называется это устройство", "ru")
+                if r.get("intent") == "name_get":
+                    say = r.get("say", "")
+                    self.later(lambda: self.name_var.set(say))
+            except Exception:
+                pass
+        if self.k and self.k.cfg.get("base"):
+            threading.Thread(target=go, daemon=True).start()
 
     def toggle_autostart(self):
         cfg = self.k.cfg
@@ -961,6 +1011,7 @@ def main():
     ui = UI(start_hidden="--tray" in sys.argv)
     k = Kasper(ui)
     ui.k = k
+    ui.root.after(3000, ui.show_name)
     ui.auto_var.set(k.cfg.get("autostart", True))
     if k.cfg.get("base"):
         ui.addr.insert(0, k.cfg["base"].replace("http://", "").replace(":8765", ""))

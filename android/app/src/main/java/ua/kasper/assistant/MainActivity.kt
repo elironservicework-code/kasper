@@ -35,6 +35,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var dialogView: TextView
     private lateinit var toggleBtn: Button
     private lateinit var textInput: EditText
+    private lateinit var nameInput: EditText
+    private lateinit var nameView: TextView
     private val io = Executors.newSingleThreadExecutor()
 
     private val scan = registerForActivityResult(ScanContract()) { r ->
@@ -56,6 +58,7 @@ class MainActivity : AppCompatActivity() {
         KasperService.DEVICE = Prefs(this).deviceId
         title = "Каспер"
         setContentView(buildUi())
+        loadName()
     }
 
     override fun onResume() {
@@ -105,6 +108,16 @@ class MainActivity : AppCompatActivity() {
                 .setOrientationLocked(false))
         }
         button("Проверить связь") { checkServer() }
+
+        header("Имя этого телефона для Каспера")
+        note("Например: «Рабочий телефон». Тогда с другого устройства можно сказать: «Каспер, сделай тише на рабочем телефоне».")
+        nameInput = EditText(this).apply {
+            hint = "Имя телефона"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        }
+        col.addView(nameInput, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        nameView = note("")
+        button("Сохранить имя") { saveName() }
 
         header("2. Чтобы Каспер работал в фоне")
         note("Нажми обе кнопки по очереди. Во второй включи «Автозапуск», а в «Контроль активности» выбери «Нет ограничений».")
@@ -197,6 +210,31 @@ class MainActivity : AppCompatActivity() {
                 "Нет связи с сервером ❌ Проверь, что Tailscale включён на обоих телефонах."
             }
             runOnUiThread { serverView.text = "Сервер: ${Prefs(this).base}\n$msg" }
+        }
+    }
+
+    private fun saveName() {
+        val n = nameInput.text.toString().trim()
+        if (n.isEmpty()) return
+        val api = Api.fromPrefs(this) ?: run { toast("Сначала отсканируй QR-код."); return }
+        nameView.text = "Сохраняю…"
+        io.execute {
+            val r = try { api.ask("назови это устройство $n", KasperService.DEVICE, "ru") } catch (e: Exception) { null }
+            runOnUiThread {
+                if (r == null) nameView.text = "Нет связи с сервером."
+                else {
+                    nameView.text = r.optString("say")
+                    if (r.optString("intent") == "name_set") nameInput.setText("")
+                }
+            }
+        }
+    }
+
+    private fun loadName() {
+        val api = Api.fromPrefs(this) ?: return
+        io.execute {
+            val r = try { api.ask("как называется это устройство", KasperService.DEVICE, "ru") } catch (e: Exception) { null }
+            if (r != null && r.optString("intent") == "name_get") runOnUiThread { nameView.text = r.optString("say") }
         }
     }
 

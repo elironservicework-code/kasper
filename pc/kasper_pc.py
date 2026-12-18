@@ -187,6 +187,8 @@ class Voice:
     def synth(self, text, lang="ru"):
         if lang not in self.tts:
             lang = "ru"
+        if lang == "uk":   # украинский голос понимает только строчные буквы и обычный апостроф
+            text = text.lower().replace("ʼ", "'").replace("’", "'")
         a = self.tts[lang].generate(text, sid=self.sid.get(lang, 0), speed=1.0)
         return a.samples, a.sample_rate
 

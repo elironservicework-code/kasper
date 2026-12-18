@@ -9,6 +9,7 @@ from datetime import datetime
 import services
 import skills
 import crm
+import devices
 import lang_uk
 from rutext import normalize, parse_reminder, say_time, say_when, short_speech
 
@@ -20,11 +21,14 @@ MONTHS = ["января", "февраля", "марта", "апреля", "ма�
 
 HELP = ("Я умею: время и дата, заметки, напоминания, будильник и таймер, погода, курс валют, "
         "новости, перевод, калькулятор, поиск в интернете, звонки, музыка и громкость, фонарик, "
-        "открыть приложение, заказы в RO App и Friends Service, а на компьютере ещё браузер, папки, блокировку и выключение. "
+        "открыть приложение, заказы в Friends Service, а на компьютере ещё браузер, папки, блокировку и выключение. "
         "Например: «поставь таймер на пять минут».")
 NO_LLM = ("Свободный разговор включим чуть позже, когда подключим бесплатный ИИ. "
           "А пока я умею: время, заметки, напоминания, погода и поиск.")
 BUSY = "Умный режим сейчас занят. Команды выполняю: время, заметки, напоминания, погода и поиск."
+BUSY_QUOTA = ("Бесплатный лимит умного режима сейчас исчерпан, попробуй через минуту. "
+              "Команды выполняю как обычно.")
+BUSY_NET = "Умный режим не отвечает: проблема со связью у сервера. Команды выполняю как обычно."
 
 YES = {"да", "ага", "конечно", "давай", "подтверждаю", "выполняй", "угу", "да да"}
 NO = {"нет", "не надо", "отмена", "не", "стоп", "отбой"}
@@ -69,7 +73,7 @@ class Brain:
             if res:
                 return res
 
-        for fn in (self._small, self._time, self._wake_pc, self._crm, self._device, self._reminders,
+        for fn in (self._names, self._small, self._time, self._wake_pc, self._crm, self._device, self._reminders,
                    self._notes, self._weather, self._skills, self._open, self._search):
             res = fn(t, text, device, cfg)
             if res:
@@ -328,12 +332,51 @@ class Brain:
             return R(NO_LLM, "no_llm")
         try:
             answer = self.llm.ask(cfg, list(hist), raw, lang=self.lang)
-        except services.LLMBusy:
+        except services.LLMBusy as e:
+            if str(e) == "quota":
+                return R(BUSY_QUOTA, "llm_busy")
+            if str(e) == "net":
+                return R(BUSY_NET, "llm_busy")
             return R(BUSY, "llm_busy")
         hist.append(("user", raw))
         hist.append(("model", answer))
         self.history[device] = (hist, time.time())
         return R(answer, "chat", raw=True)
+
+    # ---------------- названия устройств ----------------
+    NAME_RX = re.compile(
+        r"^(?:каспер[\s,]*)?(?:назови|назви|переименуй|перейменуй|назвать)\s+(?:это|этот|эту|цей|цю|мой|мій)?\s*"
+        r"(?:устройство|пристрій|пристрой|телефон|смартфон|компьютер|комп['’ʼ]?ютер|ноутбук|ноут|пк|девайс)\s+(.+)$"
+        r"|^(?:каспер[\s,]*)?(?:это|этот|цей|ця)\s+(?:устройство|пристрій|телефон|компьютер|комп['’ʼ]?ютер|ноутбук)\s+"
+        r"(?:называется|називається|зовут|звати)\s+(.+)$", re.I)
+
+    def _names(self, t, raw, device, cfg):
+        m = self.NAME_RX.match(raw.strip())
+        if m:
+            name = (m.group(1) or m.group(2) or "").strip(" .,!?«»\"'")
+            if len(name) < 2 or len(name) > 40 or not re.search(r"[^\W\d_]", name):
+                return R("Не расслышал название. Скажи, например: назови это устройство домашний ноутбук.",
+                         "name_bad")
+            name = name[:1].upper() + name[1:]
+            devices.set_name(device, name)
+            return R(f"Готово, это устройство теперь называется «{name}».", "name_set")
+        if re.search(r"^(как|як) (называется|називається|зовут|звати) (это|этот|цей|ця) "
+                     r"(устройство|пристрій|телефон|компьютер|ноутбук)", t):
+            return R(f"Это устройство называется «{devices.name_of(device, cfg)}».", "name_get")
+        if re.search(r"^(какие|які|список|покажи|перечисли|перелічи)\s+(у меня\s+|у мене\s+)?(мои\s+|мої\s+)?"
+                     r"(устройств|пристро)", t):
+            known = getattr(self, "known", {}) or {}
+            now = time.time()
+            items = sorted(known.items(), key=lambda x: -x[1])
+            if not items:
+                return R("Пока не вижу подключённых устройств.", "devices_list")
+            parts = []
+            for d, seen in items[:8]:
+                st = "на связи" if now - seen < 60 else "не на связи"
+                parts.append(f"«{devices.name_of(d, cfg)}» ({devices.kind_name(d)}, {st})")
+            return R("Устройства: " + ", ".join(parts) + ". Назвать устройство: скажи на нём "
+                     "«назови это устройство…».", "devices_list")
+        return None
 
     # ---------------- CRM (заказы) ----------------
     def _crm_sys(self, key):
@@ -502,7 +545,7 @@ class Brain:
         res = skills.open_command(t, device)
         if not res:
             return None
-        if device != "phone" and not device.startswith("pc"):
+        if not device.startswith("phone") and not device.startswith("pc"):
             return R("Открывать приложения я умею на телефоне и компьютере.", "open_not_here")
         return R(**res)
 

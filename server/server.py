@@ -99,6 +99,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"ok": True, "name": "Каспер", "version": VERSION,
                                     "llm": bool(cfg.get("gemini_api_key")), "city": cfg.get("city"),
                                     "roapp": bool(cfg.get("roapp_api_key")),
+                                    "friends": self.server.brain.crm_fs.configured(),
                                     "llm_error": self.server.brain.llm.last_error})
         if u.path == "/api/reminders/due":
             device = (qs.get("device", ["unknown"])[0])[:40]
@@ -186,7 +187,7 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/config":
             cfg = dict(kcfg.get())
             changed = []
-            for name in ("gemini_api_key", "city", "roapp_api_key"):
+            for name in ("gemini_api_key", "city", "roapp_api_key", "fs_url", "fs_email", "fs_password"):
                 if name in body:
                     cfg[name] = str(body[name]).strip()[:200]
                     changed.append(name)
@@ -204,6 +205,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"ok": True, "statuses": [s["name"] for s in sts][:15],
                                         "sample": ro.describe(sample) if sample else "заказов нет",
                                         "fields": sorted(sample.keys())[:40] if isinstance(sample, dict) else []})
+            except Exception as e:
+                return self._send(200, {"ok": False, "error": str(e)[:200]})
+        if u.path == "/api/fs_test":
+            fs = self.server.brain.crm_fs
+            if not fs.configured():
+                return self._send(200, {"ok": False, "error": "не введены адрес, email или пароль Friends Service"})
+            try:
+                fs.login()
+                me = fs._req("GET", "/auth/me")
+                r = fs._req("GET", "/orders", {"pageSize": 1, "sort": "updatedAt", "dir": "desc"})
+                items = r.get("items") or []
+                return self._send(200, {"ok": True, "user": me.get("fullName") or (me.get("user") or {}).get("fullName"),
+                                        "role": me.get("role") or (me.get("user") or {}).get("role"),
+                                        "total": r.get("total"),
+                                        "sample": fs.describe(items[0]) if items else "заказов нет"})
             except Exception as e:
                 return self._send(200, {"ok": False, "error": str(e)[:200]})
         if u.path == "/api/llm_test":

@@ -246,12 +246,14 @@ class Voice:
 class Whisper:
     """Офлайн-распознаватель Whisper: понимает русский и украинский точнее, сам определяет язык.
     Модель (~500 МБ) скачивается один раз при первом запуске."""
-    REPO = "Systran/faster-whisper-small"
+    REPOS = {"small": "Systran/faster-whisper-small", "base": "Systran/faster-whisper-base"}
 
-    def __init__(self, ui=None):
+    def __init__(self, ui=None, size="small"):
         self.model = None
         self.ui = ui
-        self.dir = os.path.join(DATA_DIR, "whisper-small")
+        self.size = size if size in self.REPOS else "small"
+        self.REPO = self.REPOS[self.size]
+        self.dir = os.path.join(DATA_DIR, "whisper-" + self.size)
         self.error = ""
 
     def load(self):
@@ -259,7 +261,7 @@ class Whisper:
             from faster_whisper import WhisperModel
             if not os.path.exists(os.path.join(self.dir, "model.bin")):
                 if self.ui:
-                    self.ui.status("Скачиваю точный распознаватель речи (около 500 МБ, один раз)…")
+                    self.ui.status("Скачиваю распознаватель речи (один раз, несколько минут)…")
                 from huggingface_hub import snapshot_download
                 snapshot_download(self.REPO, local_dir=self.dir)
             self.model = WhisperModel(self.dir, device="cpu", compute_type="int8",
@@ -277,19 +279,10 @@ class Whisper:
         audio = np.frombuffer(pcm16, dtype=np.int16).astype(np.float32) / 32768.0
         opts = dict(beam_size=1, best_of=1, temperature=0.0, vad_filter=False, without_timestamps=True,
                     condition_on_previous_text=False, initial_prompt="Каспер.")
-        # Один проход: язык определяется по тому же разбору звука, что и текст (раньше было два прохода).
-        segs, info = self.model.transcribe(audio, language=None, **opts)
-        lang = info.language
-        probs = dict(getattr(info, "all_language_probs", None) or [])
-        if lang in ("ru", "uk") and probs:
-            pru, puk = probs.get("ru", 0.0), probs.get("uk", 0.0)
-            # почти ничья — верим языку, на котором говорили до этого
-            if lang != prefer and abs(pru - puk) < 0.05:
-                lang = prefer
-                segs, _ = self.model.transcribe(audio, language=lang, **opts)
-        elif lang not in ("ru", "uk"):
-            lang = prefer
-            segs, _ = self.model.transcribe(audio, language=lang, **opts)
+        # Язык уже выбрал быстрый распознаватель (Vosk сравнивает русский и украинский),
+        # поэтому отдельное определение языка (половина времени) не делаем.
+        lang = prefer if prefer in ("ru", "uk") else "ru"
+        segs, _ = self.model.transcribe(audio, language=lang, **opts)
         text = " ".join(x.text.strip() for x in segs).strip()
         return text, lang
 
@@ -310,7 +303,9 @@ class Kasper:
         self.audio_q = queue.Queue()
         self.running = True
         self.lang = "ru"            # язык последней фразы
-        self.whisper = Whisper(ui)
+        self.whisper = Whisper(ui, self.cfg.get("whisper", "small"))
+        self.whisper_times = []
+        self.whisper_switching = False
         self.alarms = []            # (kind, timer, when)
         self.ringing = threading.Event()
 
@@ -445,13 +440,33 @@ class Kasper:
             return fallback_text, fallback_lang
         try:
             t0 = time.time()
-            text, lang = self.whisper.transcribe(audio, self.lang)
-            log.info("whisper %.1f c", time.time() - t0)
+            text, lang = self.whisper.transcribe(audio, fallback_lang or self.lang)
+            dt = time.time() - t0
+            log.info("whisper %s %.1f c", self.whisper.size, dt)
+            self.maybe_faster(dt)
             text = re.sub(r"[.!?…]+$", "", text).strip()
             return (text, lang) if text else (fallback_text, fallback_lang)
         except Exception:
             log.exception("whisper")
             return fallback_text, fallback_lang
+
+    def maybe_faster(self, dt):
+        """Если компьютер медленный (больше 2 секунд на фразу), сам переходит на лёгкую модель."""
+        self.whisper_times = (self.whisper_times + [dt])[-3:]
+        if (self.whisper.size != "small" or self.whisper_switching or len(self.whisper_times) < 3
+                or sum(self.whisper_times) / 3 < 2.0):
+            return
+        self.whisper_switching = True
+
+        def go():
+            w = Whisper(None, "base")
+            if w.load():
+                self.whisper = w
+                self.cfg["whisper"] = "base"
+                save_cfg(self.cfg)
+                log.info("распознавание: перешёл на лёгкую модель base")
+            self.whisper_switching = False
+        threading.Thread(target=go, daemon=True).start()
 
     def on_text(self, text, lang="ru", all_texts=None):
         if self.ringing.is_set() and re.search(r"стоп|хватит|выключи|досить|вимкни|тихо", text):

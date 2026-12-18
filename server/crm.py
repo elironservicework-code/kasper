@@ -7,6 +7,7 @@
 import json
 import logging
 import re
+import socket
 import time
 import uuid
 import urllib.error
@@ -374,6 +375,48 @@ class RoApp:
         return "Готово."
 
 
+# ================================================================ запасной поиск адреса (DNS)
+# Если телефон-сервер не может найти адрес сайта (ошибка Errno 7), спрашиваем адрес у публичного
+# DNS через HTTPS (Cloudflare 1.1.1.1, Google 8.8.8.8). Только для адресов из FALLBACK_HOSTS.
+FALLBACK_HOSTS = set()
+_dns_cache = {}
+_orig_getaddrinfo = socket.getaddrinfo
+
+
+def _doh(host):
+    for url, hdr in (("https://1.1.1.1/dns-query?type=A&name=", {"Accept": "application/dns-json"}),
+                     ("https://8.8.8.8/resolve?type=A&name=", {})):
+        try:
+            req = urllib.request.Request(url + urllib.parse.quote(host), headers=hdr)
+            with urllib.request.urlopen(req, timeout=8) as r:
+                j = json.loads(r.read().decode("utf-8", "replace"))
+            ips = [a["data"] for a in j.get("Answer") or [] if a.get("type") == 1 and a.get("data")]
+            if ips:
+                return ips
+        except Exception as e:
+            log.warning("DNS через HTTPS (%s): %s", url[:20], e)
+    return []
+
+
+def _getaddrinfo(host, *args, **kwargs):
+    try:
+        return _orig_getaddrinfo(host, *args, **kwargs)
+    except socket.gaierror:
+        if host not in FALLBACK_HOSTS:
+            raise
+        c = _dns_cache.get(host)
+        if not c or time.time() - c[0] > 600:
+            ips = _doh(host)
+            if not ips:
+                raise
+            c = _dns_cache[host] = (time.time(), ips)
+            log.info("адрес %s найден через DNS по HTTPS: %s", host, ips[0])
+        return _orig_getaddrinfo(c[1][0], *args, **kwargs)
+
+
+socket.getaddrinfo = _getaddrinfo
+
+
 # ================================================================ Friends Service (своя система)
 CYR_LAT = str.maketrans("авекмнорстхі", "abekmhopctxi")
 APPLE = {"iphone": ("iPhone", "PHONE"), "ipad": ("iPad", "TABLET"), "macbook": ("MacBook", "LAPTOP"),
@@ -465,6 +508,9 @@ class FriendsService:
             url = "https://" + url
         if not url.endswith("/api/v1"):
             url += "/api/v1"
+        host = urllib.parse.urlparse(url).hostname
+        if host:
+            FALLBACK_HOSTS.add(host)
         return url
 
     # ---------- HTTP
@@ -489,6 +535,12 @@ class FriendsService:
                 pass
             log.warning("Friends Service %s %s: %s %s", method, path, e.code, code)
             raise CrmError(msg or f"Friends Service ответил ошибкой {e.code}", code, e.code)
+        except urllib.error.URLError as e:
+            host = urllib.parse.urlparse(self.base()).hostname
+            if isinstance(e.reason, socket.gaierror):
+                raise CrmError(f"сервер Каспера не нашёл адрес {host}. Проверь адрес Friends Service "
+                               f"на странице настроек и интернет на сервере")
+            raise CrmError(f"нет связи с Friends Service: {e.reason}")
         except Exception as e:
             raise CrmError(f"нет связи с Friends Service: {e}")
         return json.loads(raw) if raw.strip() else {}

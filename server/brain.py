@@ -7,6 +7,7 @@ from datetime import datetime
 
 import services
 import skills
+import crm
 import lang_uk
 from rutext import normalize, parse_reminder, say_time, say_when, short_speech
 
@@ -18,7 +19,7 @@ MONTHS = ["января", "февраля", "марта", "апреля", "ма�
 
 HELP = ("Я умею: время и дата, заметки, напоминания, будильник и таймер, погода, курс валют, "
         "новости, перевод, калькулятор, поиск в интернете, звонки, музыка и громкость, фонарик, "
-        "открыть приложение, а на компьютере ещё браузер, папки, блокировку и выключение. "
+        "открыть приложение, заказы в RO App, а на компьютере ещё браузер, папки, блокировку и выключение. "
         "Например: «поставь таймер на пять минут».")
 NO_LLM = ("Свободный разговор включим чуть позже, когда подключим бесплатный ИИ. "
           "А пока я умею: время, заметки, напоминания, погода и поиск.")
@@ -43,6 +44,8 @@ class Brain:
         self.history = {}   # device -> (deque, last_ts)
         self.send_to_pc = None   # функция(action, device=None) -> сколько компьютеров получили
         self.raw_text = ""
+        self.crm_ro = crm.RoApp(get_cfg)
+        self.last_order = {}     # device -> последний найденный заказ
 
     # ------------------------------------------------------------
     def handle(self, text, device="unknown", lang="ru"):
@@ -64,7 +67,7 @@ class Brain:
             if res:
                 return res
 
-        for fn in (self._small, self._time, self._wake_pc, self._device, self._reminders,
+        for fn in (self._small, self._time, self._wake_pc, self._crm, self._device, self._reminders,
                    self._notes, self._weather, self._skills, self._open, self._search):
             res = fn(t, text, device, cfg)
             if res:
@@ -129,6 +132,15 @@ class Brain:
             if t in YES:
                 return self._pc_remote(data)
             return R("Хорошо, не трогаю компьютер.", "pc_cancel")
+        if kind == "crm_confirm":
+            if t in YES:
+                try:
+                    return R(self._crm_apply(data), "crm_done")
+                except crm.CrmError as e:
+                    return R(f"Не получилось: {e}.", "crm_error")
+            return R("Хорошо, ничего не меняю.", "crm_cancel")
+        if kind == "crm_new":
+            return self._crm_wizard(data, t, raw, device)
         if kind == "confirm_delete_note":
             if t in YES:
                 self.store.delete_note(data[0])
@@ -314,6 +326,143 @@ class Brain:
         hist.append(("model", answer))
         self.history[device] = (hist, time.time())
         return R(answer, "chat", raw=True)
+
+    # ---------------- CRM (заказы) ----------------
+    def _crm(self, t, raw, device, cfg):
+        p = crm.parse(t, raw)
+        if not p:
+            return None
+        kind, d = p
+        if d.get("system") == "friends":
+            return R("Friends Service я ещё не подключил. Подключим, как только получу описание его сервера.",
+                     "crm_fs_todo")
+        if not self.crm_ro.configured():
+            return R("RO App ещё не подключён: впиши ключ RO App на странице настроек Каспера.", "crm_no_key")
+        try:
+            return self._crm_do(kind, d, device)
+        except crm.CrmError as e:
+            return R(f"Не получилось: {e}.", "crm_error")
+
+    def _crm_order(self, number, device):
+        if number:
+            res = self.crm_ro.find_number(number)
+            if not res:
+                raise crm.CrmError(f"заказ номер {number} не найден")
+            self.last_order[device] = res[0]
+            return res[0]
+        o = self.last_order.get(device)
+        if not o:
+            raise crm.CrmError("не понял, какой заказ. Назови номер заказа")
+        return o
+
+    def _crm_do(self, kind, d, device):
+        ro = self.crm_ro
+        if kind == "summary":
+            return R(ro.summary(), "crm_summary")
+        if kind in ("find_number", "find_phone", "find_text"):
+            if kind == "find_number":
+                res, what = ro.find_number(d["number"]), f"заказ номер {d['number']}"
+            elif kind == "find_phone":
+                res, what = ro.find_phone(d["phone"]), "заказов по этому телефону"
+            else:
+                res, what = ro.find_text(d["text"]), f"заказов: {d['text']}"
+            if not res:
+                return R(f"Не нашёл {what}.", "crm_not_found")
+            self.last_order[device] = res[0]
+            if len(res) == 1:
+                return R(ro.describe(res[0]), "crm_found")
+            head = f"Нашёл {len(res)} {skills.plural(len(res), ('заказ', 'заказа', 'заказов'))}. "
+            tail = f" И ещё {len(res) - 3}." if len(res) > 3 else ""
+            return R(head + " ".join(ro.describe(o) for o in res[:3]) + tail, "crm_found_many")
+        if kind == "status":
+            o = self._crm_order(d.get("number"), device)
+            st = ro.status_by_name(d["status"])
+            if not st:
+                names = ", ".join(s["name"] for s in ro.statuses()[:8])
+                return R(f"Не нашёл статус «{d['status']}». Есть такие: {names}.", "crm_no_status")
+            num = crm._pick(o, "number", "id_label", "id")
+            self._ask_more(device, "crm_confirm", {"what": "status", "id": ro.oid(o), "num": num,
+                                                   "status_id": st["id"], "status": st["name"]})
+            return R(f"Сменить статус заказа {num} на «{st['name']}»? Скажи «да» или «нет».",
+                     "crm_confirm", expect_reply=True)
+        if kind == "update":
+            o = self._crm_order(d.get("number"), device)
+            num = crm._pick(o, "number", "id_label", "id")
+            value = d["value"]
+            if d["field"] == "estimated_price":
+                value = crm.digits(value)
+                if not value:
+                    return R("Не понял сумму.", "crm_bad_value")
+            names = {"malfunction": "неисправность", "manager_notes": "заметку", "estimated_price": "сумму"}
+            self._ask_more(device, "crm_confirm", {"what": "update", "id": ro.oid(o), "num": num,
+                                                   "fields": {d["field"]: value}})
+            return R(f"Изменить в заказе {num} {names[d['field']]} на «{value}»? Скажи «да» или «нет».",
+                     "crm_confirm", expect_reply=True)
+        if kind == "comment":
+            o = self._crm_order(d.get("number"), device)
+            num = crm._pick(o, "number", "id_label", "id")
+            if not d["text"].strip():
+                return R("Какой комментарий добавить? Скажи всё одной фразой: добавь комментарий к заказу, номер и текст.",
+                         "crm_bad_value")
+            self._ask_more(device, "crm_confirm", {"what": "comment", "id": ro.oid(o), "num": num, "text": d["text"]})
+            return R(f"Добавить к заказу {num} комментарий «{d['text']}»? Скажи «да» или «нет».",
+                     "crm_confirm", expect_reply=True)
+        if kind == "create":
+            self._ask_more(device, "crm_new", {"step": "phone"}, ttl=90)
+            return R("Создаём заказ в RO App. Назови номер телефона клиента.", "crm_new", expect_reply=True)
+        return None
+
+    def _crm_wizard(self, data, t, raw, device):
+        if t in NO or re.match(r"^(отмена|отмени|стоп|хватит)", t):
+            return R("Хорошо, заказ не создаю.", "crm_cancel")
+        step = data["step"]
+        answer = raw.strip(" .,!?")
+        if step == "phone":
+            ph = crm.digits(t)
+            if len(ph) < 9:
+                self._ask_more(device, "crm_new", data, ttl=90)
+                return R("Не расслышал номер. Повтори номер телефона цифрами.", "crm_new", expect_reply=True)
+            data.update(step="name", phone=ph)
+            self._ask_more(device, "crm_new", data, ttl=90)
+            return R("Как зовут клиента?", "crm_new", expect_reply=True)
+        if step == "name":
+            data.update(step="model", name=answer)
+            self._ask_more(device, "crm_new", data, ttl=90)
+            return R("Какое устройство? Например: айфон 11.", "crm_new", expect_reply=True)
+        if step == "model":
+            data.update(step="malfunction", model=answer)
+            self._ask_more(device, "crm_new", data, ttl=90)
+            return R("Какая неисправность?", "crm_new", expect_reply=True)
+        if step == "malfunction":
+            data.update(malfunction=answer)
+            self._ask_more(device, "crm_confirm", {"what": "create", **data})
+            p = data['phone'][-10:]
+            p = f"{p[:3]} {p[3:6]} {p[6:8]} {p[8:]}" if len(p) == 10 else data['phone']
+            return R(f"Создать заказ: {data['name']}, телефон {p}, "
+                     f"{data['model']}, {data['malfunction']}? Скажи «да» или «нет».", "crm_confirm", expect_reply=True)
+        return None
+
+    def _crm_apply(self, d):
+        ro = self.crm_ro
+        w = d["what"]
+        if w == "status":
+            ro.set_status(d["id"], d["status_id"])
+            return f"Готово, статус заказа {d['num']}: «{d['status']}»."
+        if w == "update":
+            ro.update(d["id"], d["fields"])
+            return f"Готово, заказ {d['num']} изменён."
+        if w == "comment":
+            ro.comment(d["id"], d["text"])
+            return f"Готово, комментарий к заказу {d['num']} добавлен."
+        if w == "create":
+            oid = ro.create(d["phone"], d["name"], d["model"], d["malfunction"])
+            try:
+                o = ro.get(oid)
+                num = crm._pick(o, "number", "id_label", "id") or oid
+            except crm.CrmError:
+                num = oid
+            return f"Готово, заказ создан. Номер {num}."
+        return "Готово."
 
     # ---------------- команды устройствам ----------------
     def _device(self, t, raw, device, cfg):

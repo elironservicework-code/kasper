@@ -4,5 +4,6 @@ brain.py
 lang_uk.py
 skills.py
 crm.py
+devices.py
 page.html
 update.sh

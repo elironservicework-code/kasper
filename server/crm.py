@@ -377,7 +377,7 @@ class RoApp:
 
 # ================================================================ запасной поиск адреса (DNS)
 # Если телефон-сервер не может найти адрес сайта (ошибка Errno 7), спрашиваем адрес у публичного
-# DNS через HTTPS (Cloudflare 1.1.1.1, Google 8.8.8.8). Только для адресов из FALLBACK_HOSTS.
+# DNS через HTTPS (Cloudflare 1.1.1.1, Google 8.8.8.8). Работает для всех сайтов: Friends Service, ИИ, погода.
 FALLBACK_HOSTS = set()
 _dns_cache = {}
 _orig_getaddrinfo = socket.getaddrinfo
@@ -402,7 +402,7 @@ def _getaddrinfo(host, *args, **kwargs):
     try:
         return _orig_getaddrinfo(host, *args, **kwargs)
     except socket.gaierror:
-        if host not in FALLBACK_HOSTS:
+        if not isinstance(host, str) or host == "localhost" or re.match(r"^[\d.:]+$", host):
             raise
         c = _dns_cache.get(host)
         if not c or time.time() - c[0] > 600:
@@ -419,6 +419,7 @@ socket.getaddrinfo = _getaddrinfo
 
 # ================================================================ Friends Service (своя система)
 CYR_LAT = str.maketrans("авекмнорстхі", "abekmhopctxi")
+LAT_CYR = str.maketrans("ABCEHKMOPTX", "АВСЕНКМОРТХ")
 APPLE = {"iphone": ("iPhone", "PHONE"), "ipad": ("iPad", "TABLET"), "macbook": ("MacBook", "LAPTOP"),
          "imac": ("iMac", "ALL_IN_ONE"), "airpods": ("AirPods", "OTHER"), "watch": ("Watch", "OTHER")}
 PHONE_BRANDS = {"samsung", "xiaomi", "redmi", "poco", "huawei", "honor", "motorola", "nokia", "realme", "oppo",
@@ -651,6 +652,10 @@ class FriendsService:
 
     @staticmethod
     def num(o):
+        """«A-000044» → «А44» (буква филиала и номер без нулей и дефиса)."""
+        m = re.match(r"^\s*([A-Za-zА-Яа-яІіЇїЄє]+)[-\s]*0*(\d+)\s*$", str(o.get("displayNumber") or ""))
+        if m:
+            return m.group(1).upper().translate(LAT_CYR) + m.group(2)
         return o.get("number") or o.get("displayNumber") or o.get("id")
 
     @staticmethod
@@ -788,26 +793,26 @@ def parse(t, raw):
 
     # смена статуса: «смени статус заказа 123 на готов», «заказ 123 готов»
     m = re.search(r"(?:смени|поменяй|измени|поставь|переведи|установи)\s+статус\s+" + ORDER +
-                  r"\s+(?:номер\s+)?(\d+)\s+(?:на|в)\s+(.+)$", t3)
+                  r"\s+(?:номер\s+|№\s*)?(?:[a-zа-я]\s*)?(\d+)\s+(?:на|в)\s+(.+)$", t3)
     if not m:
-        m = re.search(r"(?:переведи|поставь)\s+" + ORDER + r"\s+(?:номер\s+)?(\d+)\s+(?:в статус|на статус|в)\s+(.+)$", t3)
+        m = re.search(r"(?:переведи|поставь)\s+" + ORDER + r"\s+(?:номер\s+|№\s*)?(?:[a-zа-я]\s*)?(\d+)\s+(?:в статус|на статус|в)\s+(.+)$", t3)
     if m:
         return "status", {"system": system, "number": m.group(1), "status": m.group(2)}
     m = re.search(r"(?:смени|поменяй|измени|поставь|установи)\s+статус\s+(?:на|в)\s+(.+)$", t3)
     if m:
         return "status", {"system": system, "number": None, "status": m.group(1)}
-    m = re.search(r"(?:выдай|выдать|выдаём|выдаем)\s+(?:клиенту\s+)?" + ORDER + r"\s+(?:номер\s+)?(\d+)", t3)
+    m = re.search(r"(?:выдай|выдать|выдаём|выдаем)\s+(?:клиенту\s+)?" + ORDER + r"\s+(?:номер\s+|№\s*)?(?:[a-zа-я]\s*)?(\d+)", t3)
     if m:
         return "status", {"system": system, "number": m.group(1), "status": "выдан"}
 
     # комментарий
     m = re.search(r"(?:добавь|напиши|оставь)\s+комментари\w*\s+(?:к|в|до)?\s*" + ORDER +
-                  r"\s+(?:номер\s+)?(\d+)\s*(.*)$", t3)
+                  r"\s+(?:номер\s+|№\s*)?(?:[a-zа-я]\s*)?(\d+)\s*(.*)$", t3)
     if m:
         return "comment", {"system": system, "number": m.group(1), "text": m.group(2)}
 
     # изменение полей
-    m = re.search(r"(?:измени|поменяй|исправь|обнови)\s+(?:в\s+)?" + ORDER + r"\s+(?:номер\s+)?(\d+)\s+"
+    m = re.search(r"(?:измени|поменяй|исправь|обнови)\s+(?:в\s+)?" + ORDER + r"\s+(?:номер\s+|№\s*)?(?:[a-zа-я]\s*)?(\d+)\s+"
                   r"(неисправност\w*|поломк\w*|проблем\w*|диагноз\w*|заметк\w*|примечани\w*|цен\w*|стоимост\w*|сумм\w*)\s+(?:на\s+)?(.+)$", t3)
     if m:
         field = m.group(2)
@@ -835,7 +840,7 @@ def parse(t, raw):
     m = re.search(r"(?:по\s+)?(?:неисправност\w*|поломк\w*|проблем\w*)\s+(.+)$", t3)
     if m:
         return "find_text", {"system": system, "text": m.group(1), "kind": "malfunction"}
-    m = re.search(ORDER + r"\s+(?:номер\s+|№\s*)?(\d+)\b", t3)
+    m = re.search(ORDER + r"\s+(?:номер\s+|№\s*)?(?:[a-zа-я]\s*)?(\d+)\b", t3)
     if m:
         d = digits(t3[m.start(1):])
         if len(d) >= 9:

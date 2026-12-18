@@ -43,6 +43,18 @@ class Prefs(ctx: Context) {
     var alarms: String
         get() = sp.getString("alarms", "[]") ?: "[]"
         set(v) = sp.edit().putString("alarms", v).apply()
+    /** Своё имя устройства для сервера: «phone-модель-xxxx» (чтобы различать несколько телефонов). */
+    val deviceId: String
+        get() {
+            var id = sp.getString("device_id", "") ?: ""
+            if (id.isBlank()) {
+                val model = Build.MODEL.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-').take(20)
+                id = "phone-" + (if (model.isBlank()) "android" else model) + "-" +
+                    java.util.UUID.randomUUID().toString().take(4)
+                sp.edit().putString("device_id", id).apply()
+            }
+            return id
+        }
     /** Распознавать команды через Google (точнее). */
     var google: Boolean
         get() = sp.getBoolean("google", true)
@@ -81,6 +93,11 @@ class Api(private val base: String, private val key: String) {
     }
 
     fun health(): JSONObject = request("GET", "/api/health", null)
+
+    /** Команды для этого телефона, отданные с другого устройства («…на рабочем телефоне»). */
+    fun inbox(device: String): JSONArray =
+        request("GET", "/api/inbox?device=" + URLEncoder.encode(device, "UTF-8"), null)
+            .optJSONArray("items") ?: JSONArray()
 
     private fun request(method: String, path: String, body: JSONObject?): JSONObject {
         val c = URL(base + path).openConnection() as HttpURLConnection

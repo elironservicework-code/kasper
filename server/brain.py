@@ -73,7 +73,7 @@ class Brain:
             if res:
                 return res
 
-        for fn in (self._names, self._small, self._time, self._wake_pc, self._crm, self._device, self._reminders,
+        for fn in (self._names, self._memory, self._small, self._time, self._wake_pc, self._crm, self._device, self._reminders,
                    self._notes, self._weather, self._skills, self._open, self._search):
             res = fn(t, text, device, cfg)
             if res:
@@ -263,7 +263,43 @@ class Brain:
 
     def _save_note(self, body, device):
         self.store.add_note(body, device)
+        if re.match(r"^(запомни|запам.ятай)", (self.raw_text or "").strip().lower()):
+            return R("Запомнил.", "note_add")
         return R("Готово, записал.", "note_add")
+
+    # ---------------- память: то, что просили запомнить ----------------
+    def _memory_text(self, k=60):
+        """Заметки и «запомни…» — для умного режима, чтобы он отвечал с их учётом на любом устройстве."""
+        rows = self.store.last_notes(k)
+        if not rows:
+            return ""
+        lines = [f"- {datetime.fromtimestamp(ts).strftime('%d.%m.%Y')}: {txt}" for _, ts, txt in reversed(rows)]
+        return ("Что пользователь просил тебя запомнить (используй это, когда отвечаешь; "
+                "если вопрос об этом — ответь по этим записям):\n" + "\n".join(lines))
+
+    def _recall(self, t):
+        """Без умного режима: ищем ответ в том, что просили запомнить."""
+        stop = {"что", "как", "где", "кто", "когда", "какой", "какая", "какие", "сколько", "мой", "моя", "мои",
+                "у", "меня", "я", "ты", "помнишь", "знаешь", "скажи", "напомни", "а", "и", "в", "на", "про", "о"}
+        words = {w for w in t.split() if w not in stop and len(w) > 2}
+        if not words:
+            return None
+        best, score = None, 0
+        for _, _, txt in self.store.last_notes(200):
+            tw = set(normalize(txt).split())
+            sc = sum(1 for w in words for x in tw if x.startswith(w[:5]) or w.startswith(x[:5]))
+            if sc > score:
+                best, score = txt, sc
+        return best if score >= max(1, len(words) // 2) else None
+
+    def _memory(self, t, raw, device, cfg):
+        if re.search(r"^(что|чего) (ты )?(помнишь|запомнил|знаешь) (обо мне|про меня|о мне)|"
+                     r"^что ты (помнишь|запомнил)$|^(що|шо) ти (памʼятаєш|пам.ятаєш)", t):
+            rows = self.store.last_notes(8)
+            if not rows:
+                return R("Пока ты ничего не просил запомнить. Скажи: «Каспер, запомни, что…».", "memory_list")
+            return R(short_speech("Я помню: " + "; ".join(txt for _, _, txt in rows) + ".", 600), "memory_list")
+        return None
 
     # ---------------- погода ----------------
     def _weather(self, t, raw, device, cfg):
@@ -323,16 +359,23 @@ class Brain:
 
     # ---------------- свободный разговор ----------------
     def _chat(self, t, raw, device, cfg):
-        hist, last = self.history.get(device, (deque(maxlen=8), 0))
-        if time.time() - last > 600:
-            hist = deque(maxlen=8)   # через 10 минут тишины разговор забывается
+        # один общий разговор для всех устройств: начал на телефоне — продолжил на компьютере
+        hist, last = self.history.get("all", (deque(maxlen=12), 0))
+        if time.time() - last > 1800:
+            hist = deque(maxlen=12)   # через 30 минут тишины разговор забывается (записи «запомни» — нет)
         if not cfg.get("gemini_api_key"):
             if re.match(r"^(привет|здравствуй|добрый (день|вечер)|доброе утро)", t):
                 return R("Привет! Слушаю.", "greeting")
+            found = self._recall(t)
+            if found:
+                return R(f"Ты просил запомнить: {found}", "memory_recall")
             return R(NO_LLM, "no_llm")
         try:
-            answer = self.llm.ask(cfg, list(hist), raw, lang=self.lang)
+            answer = self.llm.ask(cfg, list(hist), raw, lang=self.lang, extra=self._memory_text())
         except services.LLMBusy as e:
+            found = self._recall(t)
+            if found:
+                return R(f"Ты просил запомнить: {found}", "memory_recall")
             if str(e) == "quota":
                 return R(BUSY_QUOTA, "llm_busy")
             if str(e) == "net":
@@ -340,7 +383,7 @@ class Brain:
             return R(BUSY, "llm_busy")
         hist.append(("user", raw))
         hist.append(("model", answer))
-        self.history[device] = (hist, time.time())
+        self.history["all"] = (hist, time.time())
         return R(answer, "chat", raw=True)
 
     # ---------------- названия устройств ----------------

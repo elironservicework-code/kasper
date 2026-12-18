@@ -43,6 +43,21 @@ jobs:
           rm -f $M/voice-*/MODEL_CARD
           # у обоих голосов одинаковые словари произношения — оставляем один экземпляр
           rm -rf $M/voice-uk/espeak-ng-data
+          # украинский голос читает буквы, а не звуки — помечаем это в модели
+          python3 -m pip install -q --break-system-packages onnx
+          python3 - "$M/voice-uk" <<'PY'
+          import glob, sys, onnx
+          path = glob.glob(sys.argv[1] + "/*.onnx")[0]
+          m = onnx.load(path)
+          new = {"frontend": "characters", "add_blank": "1", "use_eos_bos": "1", "bos_id": "1", "eos_id": "2", "blank_id": "0"}
+          keep = [p for p in m.metadata_props if p.key not in new]
+          del m.metadata_props[:]
+          m.metadata_props.extend(keep)
+          for k, v in new.items():
+              e = m.metadata_props.add(); e.key = k; e.value = v
+          onnx.save(m, path)
+          print("voice-uk: characters frontend")
+          PY
           du -sh $M/*
           mkdir -p android/app/libs
           curl -fsSL -o android/app/libs/sherpa-onnx.aar https://huggingface.co/csukuangfj/sherpa-onnx-libs/resolve/main/android/aar/sherpa-onnx-1.12.14.aar

@@ -27,6 +27,27 @@ logging.basicConfig(filename=os.path.join(DATA_DIR, "kasper.log"), level=logging
 log = logging.getLogger("kasper")
 
 sys.path.insert(0, BASE_DIR)
+
+
+def _preload_vosk_runtime():
+    """Загружаем «свои» библиотеки распознавателя Vosk заранее, чтобы ему не подсунули
+    одноимённые библиотеки других компонентов (иначе модель не загружается)."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        import importlib.util
+        spec = importlib.util.find_spec("vosk")
+        d = os.path.dirname(spec.origin)
+        for name in ("libwinpthread-1.dll", "libgcc_s_seh-1.dll", "libstdc++-6.dll"):
+            p = os.path.join(d, name)
+            if os.path.exists(p):
+                ctypes.WinDLL(p)
+    except Exception:
+        log.exception("preload vosk")
+
+
+_preload_vosk_runtime()
 import actions  # noqa: E402
 
 WAKE_RE = re.compile(r"касп[еэи]р\S*")

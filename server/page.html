@@ -48,6 +48,11 @@
 <p class="sub">RO App: ключ из RO App → Настройки → API. Вставь его сюда (не пиши ключ в чат).</p>
 <div class="row"><input id="rk" type="password" placeholder="Ключ RO App" autocomplete="off"><button id="rks">Сохранить</button></div>
 <div class="quick"><button id="crmtest">Проверить RO App</button></div>
+<p class="sub">Friends Service: адрес сервера, email и пароль сотрудника «Голосовой ассистент». Пароль вводи только здесь, не в чат.</p>
+<div class="row"><input id="fsu" placeholder="Адрес (https://…)" autocomplete="off"></div>
+<div class="row"><input id="fse" placeholder="Email сотрудника" autocomplete="off"></div>
+<div class="row"><input id="fsp" type="password" placeholder="Пароль сотрудника" autocomplete="new-password"><button id="fss">Сохранить</button></div>
+<div class="quick"><button id="fstest">Проверить Friends Service</button></div>
 <p class="sub">Город для погоды по умолчанию.</p>
 <div class="row"><input id="city" placeholder="Например: Киев"><button id="cs">Сохранить</button></div>
 <script>
@@ -137,6 +142,23 @@
       document.getElementById('rk').value = '';
       add('Ключ RO App сохранён ✅ Нажми «Проверить RO App».', 'k');
     }).catch(function () { add('Не удалось сохранить ключ.', 'err'); });
+  };
+  document.getElementById('fss').onclick = function () {
+    var b = {}, u = document.getElementById('fsu').value.trim(), e = document.getElementById('fse').value.trim(),
+        p = document.getElementById('fsp').value;
+    if (u) b.fs_url = u; if (e) b.fs_email = e; if (p) b.fs_password = p;
+    if (!u && !e && !p) return;
+    post('/api/config', b).then(function () {
+      document.getElementById('fsp').value = '';
+      add('Данные Friends Service сохранены ✅ Нажми «Проверить Friends Service».', 'k');
+    }).catch(function () { add('Не удалось сохранить.', 'err'); });
+  };
+  document.getElementById('fstest').onclick = function () {
+    add('Проверяю Friends Service…', 'me');
+    post('/api/fs_test', {}).then(function (j) {
+      if (j.ok) { add('Friends Service подключён ✅ Вошёл как: ' + j.user + ' (' + j.role + '). Заказов в работе: ' + j.total + '. Последний: ' + j.sample, 'k'); }
+      else { add('Friends Service не ответил ❌ ' + j.error, 'err'); }
+    }).catch(function () { add('Нет связи с сервером.', 'err'); });
   };
   document.getElementById('crmtest').onclick = function () {
     add('Проверяю RO App…', 'me');

@@ -1,0 +1,41 @@
+name: TTS probe
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/ttsprobe.yml']
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Probe Ukrainian voice
+        run: |
+          pip install -q "sherpa-onnx<2" numpy onnx
+          curl -fsSL -o tuk.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-uk_UA-ukrainian_tts-medium.tar.bz2
+          tar xjf tuk.tar.bz2
+          D=vits-piper-uk_UA-ukrainian_tts-medium
+          ls $D; head -c 600 $D/tokens.txt | tr '\n' ' '; echo
+          python - <<'PY'
+          import onnx, sherpa_onnx, glob
+          D = "vits-piper-uk_UA-ukrainian_tts-medium"
+          m = onnx.load(glob.glob(D + "/*.onnx")[0], load_external_data=False)
+          print("META", {p.key: p.value[:80] for p in m.metadata_props})
+          def make(data_dir):
+              c = sherpa_onnx.OfflineTtsConfig(model=sherpa_onnx.OfflineTtsModelConfig(
+                  vits=sherpa_onnx.OfflineTtsVitsModelConfig(model=glob.glob(D + "/*.onnx")[0], lexicon="",
+                      tokens=D + "/tokens.txt", data_dir=data_dir), provider="cpu", num_threads=2, debug=False))
+              return sherpa_onnx.OfflineTts(c)
+          for dd in (D + "/espeak-ng-data", ""):
+              try:
+                  t = make(dd)
+              except Exception as e:
+                  print("init fail", repr(dd), e); continue
+              for txt in ("Перевірка звʼязку.", "перевірка зв'язку.", "Котра зараз година? Зараз сьома година ранку."):
+                  a = t.generate(txt, sid=1, speed=1.0)
+                  print(repr(dd[-15:]), repr(txt), len(a.samples), a.sample_rate, round(len(a.samples) / a.sample_rate, 2), "s")
+          PY

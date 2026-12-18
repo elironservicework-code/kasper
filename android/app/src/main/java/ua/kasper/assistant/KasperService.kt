@@ -13,14 +13,20 @@ import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.ToneGenerator
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
+import com.k2fsa.sherpa.onnx.GeneratedAudio
 import com.k2fsa.sherpa.onnx.OfflineTts
 import com.k2fsa.sherpa.onnx.OfflineTtsConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
@@ -31,18 +37,23 @@ import org.vosk.Recognizer
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 
 /**
- * Каспер в фоне: слушает слово «Каспер» на русском и украинском, понимает команду,
- * спрашивает мозг на сервере и отвечает голосом (Руслан — по-русски, Микита — по-украински).
- * Голос не записывается и не отправляется — на сервер уходит только распознанный текст.
+ * Каспер в фоне.
+ * 1) Слово «Каспер» ловится без интернета (Vosk) — звук никуда не уходит.
+ * 2) Саму команду после сигнала распознаёт Google (точнее, понимает русский и украинский).
+ *    Если Google недоступен — команду распознаёт Vosk.
+ * 3) Мозг на сервере решает, что ответить и что сделать; телефон выполняет действие и отвечает голосом
+ *    (Руслан — по-русски, Микита — по-украински), фраза за фразой, чтобы начать говорить быстрее.
  */
 class KasperService : Service() {
 
-    enum class Mode { LOADING, WAKE, COMMAND, BUSY, SPEAKING, STOPPED }
+    enum class Mode { LOADING, WAKE, COMMAND, GOOGLE, CONFIRM, BUSY, SPEAKING, STOPPED }
 
     companion object {
+        const val TAG = "Kasper"
         const val NOTIF_ID = 1
         const val ACTION_STOP = "ua.kasper.STOP"
         const val ACTION_LISTEN = "ua.kasper.LISTEN"
@@ -57,6 +68,9 @@ class KasperService : Service() {
         var replyListener: ((String, String) -> Unit)? = null
 
         private val WAKE_RE = Regex("касп[еэи]р\\S*")
+        private val YES_RE = Regex("^(да|так|ага|угу|давай|конечно|звони|звони давай|подтверждаю|да да|так так|авжеж|звісно|дзвони)\\b")
+        private val NO_RE = Regex("^(нет|ні|не|не надо|не треба|отмена|скасуй|стоп)\\b")
+        private val STOP_RE = Regex("(стоп|хватит|выключи|вимкни|досить|тихо|заткнись)")
         private val UK_LOCAL = mapOf(
             "Слушаю" to "Слухаю", "Не расслышал." to "Не розчув.",
             "Нет связи с сервером Каспера. Проверь интернет и Tailscale." to
@@ -65,22 +79,47 @@ class KasperService : Service() {
                 "Сервер не прийняв ключ. Відскануй QR-код заново.",
             "Я ещё не подключён к серверу. Открой приложение Каспер и отсканируй QR-код." to
                 "Я ще не підключений до сервера. Відкрий застосунок Каспер і відскануй QR-код.",
+            "Скажи «да» или «нет»." to "Скажи «так» або «ні».",
+            "Позвонить: %s?" to "Подзвонити: %s?",
+            "Не нашёл контакт «%s»." to "Не знайшов контакт «%s».",
+            "Разреши доступ к контактам и звонкам: открой приложение Каспер и нажми «Звонки по контактам»." to
+                "Дозволь доступ до контактів і дзвінків: відкрий застосунок Каспер і натисни «Дзвінки за контактами».",
+            "Хорошо, не звоню." to "Добре, не дзвоню.", "Хорошо." to "Добре.",
+            "Не нашёл приложение «%s»." to "Не знайшов застосунок «%s».",
+            "Открываю %s." to "Відкриваю %s.",
+            "Нажми на уведомление, чтобы открыть %s. Чтобы открывать сразу, разреши «Поверх других окон» в Каспере." to
+                "Натисни на сповіщення, щоб відкрити %s. Щоб відкривати одразу, дозволь «Поверх інших вікон» у Каспері.",
+            "Не получилось включить фонарик." to "Не вдалося увімкнути ліхтарик.",
+            "Звоню." to "Дзвоню.",
         )
     }
 
     private val main = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor()
     private val speaker = Executors.newSingleThreadExecutor()
+    private val generator = Executors.newSingleThreadExecutor()
     private val poller = Executors.newSingleThreadScheduledExecutor()
+    private lateinit var prefs: Prefs
 
-    // распознавание (два языка сразу)
-    private val models = HashMap<String, Model>()
+    // распознавание слова «Каспер» (и запасное распознавание команд)
+    private var model: Model? = null
     private var audioThread: Thread? = null
     @Volatile private var listening = false
     @Volatile private var needReset = false
+    @Volatile private var micPaused = false
+    @Volatile private var micIdle = false
     private var mode = Mode.LOADING
     private var lang = "ru"
     private var commandToken = Any()
+
+    // распознавание команды через Google
+    private var recognizer: SpeechRecognizer? = null
+    private var googleToken = Any()
+    private var googleFailUntil = 0L
+    private var detectedLang: String? = null
+
+    // подтверждение (звонок)
+    private var pendingYes: (() -> Unit)? = null
 
     // голос
     private val voices = HashMap<String, OfflineTts>()
@@ -97,6 +136,8 @@ class KasperService : Service() {
     // ------------------------------------------------------------ жизненный цикл
     override fun onCreate() {
         super.onCreate()
+        prefs = Prefs(this)
+        lang = prefs.lang
         Notifs.channels(this)
         try {
             val type = if (Build.VERSION.SDK_INT >= 30) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
@@ -112,6 +153,7 @@ class KasperService : Service() {
             setReferenceCounted(false)
             acquire()
         }
+        initSystemTts()
         setStatus("Готовлю распознавание и голоса… (первый раз 1–2 минуты)")
         io.execute { loadModels() }
         poller.scheduleWithFixedDelay({ pollReminders() }, 10, 30, TimeUnit.SECONDS)
@@ -124,9 +166,9 @@ class KasperService : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
-            ACTION_LISTEN -> main.post { if (running && models.isNotEmpty()) startCommand("Слушаю") }
+            ACTION_LISTEN -> main.post { if (running && model != null) listenCommand("Слушаю") }
             ACTION_TEXT -> intent.getStringExtra(EXTRA_TEXT)?.let { t ->
-                main.post { if (running) process(t, if (Regex("[іїєґ]").containsMatchIn(t.lowercase())) "uk" else "ru") }
+                main.post { if (running) process(t, guessLang(t, prefs.lang)) }
             }
         }
         return START_STICKY
@@ -136,13 +178,15 @@ class KasperService : Service() {
         running = false
         listening = false
         mode = Mode.STOPPED
+        try { recognizer?.destroy() } catch (e: Exception) {}
         try { audioThread?.join(1500) } catch (e: Exception) {}
         poller.shutdownNow()
         io.shutdownNow()
         speaker.shutdownNow()
+        generator.shutdownNow()
         try { sysTts?.shutdown() } catch (e: Exception) {}
         voices.values.forEach { try { it.release() } catch (e: Exception) {} }
-        models.values.forEach { try { it.close() } catch (e: Exception) {} }
+        try { model?.close() } catch (e: Exception) {}
         try { wakeLock?.release() } catch (e: Exception) {}
         status = "Каспер выключен"
         statusListener?.invoke(status)
@@ -153,16 +197,12 @@ class KasperService : Service() {
     private fun loadModels() {
         try {
             val base = ModelInstaller.ensure(this)
-            for (l in listOf("ru", "uk")) {
-                val dir = File(base, "vosk-$l")
-                if (dir.isDirectory) models[l] = Model(dir.absolutePath)
-            }
+            model = Model(File(base, "vosk-ru").absolutePath)
             loadVoices(base)
-            if (voices.isEmpty()) main.post { initSystemTts() }
             main.post {
                 if (!running) return@post
                 startAudio()
-                speakNow("Каспер на связи.", "ru") { startWake() }
+                speakNow(if (lang == "uk") "Каспер на звʼязку." else "Каспер на связи.", lang) { startWake() }
             }
         } catch (e: Throwable) {
             main.post { setStatus("Не удалось загрузить распознавание речи: ${e.message}") }
@@ -171,6 +211,7 @@ class KasperService : Service() {
 
     private fun loadVoices(base: File) {
         val list = listOf(Triple("ru", "voice-ru", null as String?), Triple("uk", "voice-uk", "mykyta"))
+        val sharedEspeak = File(base, "voice-ru/espeak-ng-data")
         for ((l, folder, speakerName) in list) {
             try {
                 val dir = File(base, folder)
@@ -182,14 +223,15 @@ class KasperService : Service() {
                         sid = json.optJSONObject("speaker_id_map")?.optInt(speakerName, 0) ?: 0
                     } catch (e: Exception) {}
                 }
+                val espeak = File(dir, "espeak-ng-data").takeIf { it.isDirectory } ?: sharedEspeak
                 val cfg = OfflineTtsConfig(
                     model = OfflineTtsModelConfig(
                         vits = OfflineTtsVitsModelConfig(
                             model = onnx.absolutePath,
                             tokens = File(dir, "tokens.txt").absolutePath,
-                            dataDir = File(dir, "espeak-ng-data").absolutePath,
+                            dataDir = espeak.absolutePath,
                         ),
-                        numThreads = 2,
+                        numThreads = 4,
                         debug = false,
                         provider = "cpu",
                     ),
@@ -197,7 +239,7 @@ class KasperService : Service() {
                 voices[l] = OfflineTts(config = cfg)
                 sids[l] = sid
             } catch (e: Throwable) {
-                // голос этого языка не загрузился — будет запасной
+                Log.w(TAG, "голос $l не загрузился", e)
             }
         }
     }
@@ -208,29 +250,22 @@ class KasperService : Service() {
         }
     }
 
-    // ------------------------------------------------------------ микрофон
+    // ------------------------------------------------------------ микрофон (Vosk)
     private fun startAudio() {
         if (audioThread != null) return
         audioThread = Thread({ audioLoop() }, "kasper-audio").apply { start() }
     }
 
-    private fun score(res: JSONObject): Double {
-        val words = res.optJSONArray("result") ?: return 0.0
-        if (words.length() == 0) return 0.0
-        var sum = 0.0
-        for (i in 0 until words.length()) sum += words.getJSONObject(i).optDouble("conf", 0.0)
-        return sum / words.length()
-    }
+    private fun avgConf(words: List<JSONObject>): Double =
+        if (words.isEmpty()) 0.0 else words.sumOf { it.optDouble("conf", 0.0) } / words.size
 
     private fun audioLoop() {
-        val recs = HashMap<String, Recognizer>()
-        for ((l, m) in models) recs[l] = Recognizer(m, RATE.toFloat()).apply { setWords(true) }
-        val minBuf = AudioRecord.getMinBufferSize(RATE, android.media.AudioFormat.CHANNEL_IN_MONO,
-            android.media.AudioFormat.ENCODING_PCM_16BIT)
+        val m = model ?: return
+        val rec = Recognizer(m, RATE.toFloat()).apply { setWords(true) }
+        val minBuf = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         val record = try {
             AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, RATE,
-                android.media.AudioFormat.CHANNEL_IN_MONO, android.media.AudioFormat.ENCODING_PCM_16BIT,
-                maxOf(minBuf, 16000))
+                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf, 16000))
         } catch (e: SecurityException) {
             main.post { setStatus("Нет разрешения на микрофон.") }
             return
@@ -240,40 +275,38 @@ class KasperService : Service() {
             return
         }
         record.startRecording()
-        val buf = ShortArray(2000)
+        var recording = true
+        val buf = ShortArray(1600)
         try {
             while (running) {
+                if (micPaused) {
+                    // микрофон нужен Google — отдаём его
+                    if (recording) { try { record.stop() } catch (e: Exception) {}; recording = false }
+                    micIdle = true
+                    Thread.sleep(40)
+                    continue
+                }
+                if (!recording) {
+                    try { record.startRecording() } catch (e: Exception) {}
+                    recording = true
+                    micIdle = false
+                    needReset = true
+                }
                 val n = record.read(buf, 0, buf.size)
-                if (n <= 0) continue
-                if (!listening) continue
-                if (needReset) {
-                    recs.values.forEach { it.reset() }
-                    needReset = false
-                }
-                val done = recs.filter { (_, r) -> r.acceptWaveForm(buf, n) }.keys
-                if (done.isEmpty()) continue
-                val results = HashMap<String, JSONObject>()
-                for ((l, r) in recs) {
-                    val raw = if (l in done) r.result else r.finalResult
-                    results[l] = try { JSONObject(raw) } catch (e: Exception) { JSONObject() }
-                    r.reset()
-                }
-                var best: String? = null
-                var bestScore = -1.0
-                val cur = lang
-                for ((l, res) in results) {
-                    if (res.optString("text").isBlank()) continue
-                    val sc = score(res) + if (l == cur) 0.03 else 0.0
-                    if (sc > bestScore) { best = l; bestScore = sc }
-                }
-                val b = best ?: continue
-                val texts = results.mapValues { it.value.optString("text").trim() }
-                main.post { onText(texts[b] ?: "", b, texts) }
+                if (n <= 0 || !listening) continue
+                if (needReset) { rec.reset(); needReset = false }
+                if (!rec.acceptWaveForm(buf, n)) continue
+                val res = try { JSONObject(rec.result) } catch (e: Exception) { continue }
+                val text = res.optString("text").trim()
+                if (text.isEmpty()) continue
+                val arr = res.optJSONArray("result")
+                val words = if (arr == null) emptyList() else (0 until arr.length()).map { arr.getJSONObject(it) }
+                main.post { onText(text, words) }
             }
         } finally {
             try { record.stop() } catch (e: Exception) {}
             record.release()
-            recs.values.forEach { try { it.close() } catch (e: Exception) {} }
+            try { rec.close() } catch (e: Exception) {}
         }
     }
 
@@ -287,7 +320,18 @@ class KasperService : Service() {
         setStatus("Жду слово «Каспер»")
     }
 
-    /** prompt = что сказать перед слушанием; null — только короткий сигнал. */
+    /** Слушать команду: через Google (точнее), если он доступен, иначе офлайн. */
+    private fun listenCommand(prompt: String?) {
+        if (!running) return
+        val google = prefs.google && System.currentTimeMillis() > googleFailUntil &&
+            SpeechRecognizer.isRecognitionAvailable(this)
+        if (!google) { startCommand(prompt); return }
+        listening = false
+        if (prompt != null) speakNow(tr(prompt), next = { startGoogle() })
+        else { beep(); main.postDelayed({ startGoogle() }, 180) }
+    }
+
+    /** Запасной вариант: команду распознаёт Vosk (только русский). */
     private fun startCommand(prompt: String?) {
         if (!running) return
         val go: () -> Unit = {
@@ -306,23 +350,147 @@ class KasperService : Service() {
         if (prompt != null) speakNow(tr(prompt), next = go) else { listening = false; beep(); main.postDelayed(go, 250) }
     }
 
-    private fun onText(text: String, l: String, all: Map<String, String>) {
+    private fun onText(text: String, words: List<JSONObject>) {
         if (!listening || text.isBlank()) return
+        if (Alarms.ringing && STOP_RE.containsMatchIn(text)) {
+            Alarms.dismissRinging(this)
+            return
+        }
         when (mode) {
             Mode.WAKE -> {
-                val m = WAKE_RE.find(text)
-                val rest = if (m != null) text.substring(m.range.last + 1).trim()
-                else if (all.values.any { WAKE_RE.containsMatchIn(it) }) text.substringAfter(' ', "").trim()
-                else return
-                lang = l
-                if (rest.length >= 2) process(rest, l) else startCommand("Слушаю")
+                val m = WAKE_RE.find(text) ?: return
+                val rest = text.substring(m.range.last + 1).trim()
+                val idx = words.indexOfFirst { WAKE_RE.matches(it.optString("word")) }
+                val restConf = avgConf(if (idx >= 0) words.drop(idx + 1) else emptyList())
+                if (rest.length >= 2 && prefs.lang == "ru" && restConf >= 0.85) {
+                    process(rest, "ru")          // сказали всё сразу и чётко — не переспрашиваем
+                } else if (rest.length >= 2) {
+                    listenCommand("Слушаю")       // фраза неразборчива — слушаем ещё раз, точнее
+                } else {
+                    listenCommand(null)           // короткий сигнал, потом команда
+                }
             }
-            Mode.COMMAND -> { lang = l; commandToken = Any(); process(text, l) }
+            Mode.COMMAND -> { commandToken = Any(); process(text, "ru") }
+            Mode.CONFIRM -> {
+                commandToken = Any()
+                val t = text.lowercase()
+                val yes = pendingYes
+                pendingYes = null
+                if (YES_RE.containsMatchIn(t) && yes != null) yes()
+                else speakNow(tr("Хорошо.")) { startWake() }
+            }
             else -> {}
         }
     }
 
+    // ------------------------------------------------------------ Google
+    private fun recognizerIntent(): Intent {
+        val primary = if (prefs.lang == "uk") "uk-UA" else "ru-RU"
+        val other = if (primary == "uk-UA") "ru-RU" else "uk-UA"
+        return Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, primary)
+            putExtra("android.speech.extra.EXTRA_ADDITIONAL_LANGUAGES", arrayOf(other))
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+            if (Build.VERSION.SDK_INT >= 34) {
+                putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_DETECTION, true)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_DETECTION_ALLOWED_LANGUAGES, arrayListOf(primary, other))
+            }
+        }
+    }
+
+    private fun startGoogle() {
+        if (!running) return
+        mode = Mode.GOOGLE
+        listening = false
+        micPaused = true
+        detectedLang = null
+        setStatus("Слушаю команду…")
+        val token = Any()
+        googleToken = token
+        val started = System.currentTimeMillis()
+        // ждём, пока Vosk отпустит микрофон
+        fun go() {
+            if (googleToken !== token) return
+            if (!micIdle && System.currentTimeMillis() - started < 600) { main.postDelayed({ go() }, 30); return }
+            val sr = try { SpeechRecognizer.createSpeechRecognizer(this) } catch (e: Exception) { null }
+            if (sr == null) { googleFailed(token, -1); return }
+            recognizer = sr
+            sr.setRecognitionListener(object : RecognitionListener {
+                override fun onResults(b: Bundle?) {
+                    if (googleToken !== token) return
+                    val text = b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
+                    endGoogle()
+                    if (text.isEmpty()) { notHeard(); return }
+                    val l = guessLang(text, detectedLang ?: prefs.lang)
+                    if (l != prefs.lang) prefs.lang = l
+                    process(text, l)
+                }
+                override fun onError(error: Int) {
+                    if (googleToken !== token) return
+                    googleFailed(token, error)
+                }
+                override fun onLanguageDetection(results: Bundle) {
+                    results.getString(SpeechRecognizer.DETECTED_LANGUAGE)?.let { detectedLang = it.take(2) }
+                }
+                override fun onReadyForSpeech(p: Bundle?) {}
+                override fun onBeginningOfSpeech() {}
+                override fun onRmsChanged(v: Float) {}
+                override fun onBufferReceived(b: ByteArray?) {}
+                override fun onEndOfSpeech() { setStatus("Думаю…") }
+                override fun onPartialResults(b: Bundle?) {}
+                override fun onEvent(t: Int, b: Bundle?) {}
+            })
+            try {
+                sr.startListening(recognizerIntent())
+            } catch (e: Exception) {
+                googleFailed(token, -2)
+                return
+            }
+            main.postDelayed({
+                if (googleToken === token) { try { sr.cancel() } catch (e: Exception) {}; endGoogle(); notHeard() }
+            }, 15000)
+        }
+        go()
+    }
+
+    private fun endGoogle() {
+        googleToken = Any()
+        try { recognizer?.destroy() } catch (e: Exception) {}
+        recognizer = null
+        micPaused = false
+    }
+
+    private fun googleFailed(token: Any, error: Int) {
+        if (googleToken !== token) return
+        endGoogle()
+        if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+            notHeard()
+            return
+        }
+        // Google не работает (нет интернета, нет приложения Google и т. п.) — 10 минут слушаем сами
+        Log.w(TAG, "Google recognizer error $error")
+        googleFailUntil = System.currentTimeMillis() + 10 * 60_000
+        startCommand("Слушаю")
+    }
+
+    private fun notHeard() = speakNow(tr("Не расслышал.")) { startWake() }
+
+    /** Язык фразы: по буквам, иначе — тот, что вернул распознаватель, иначе — обычный. */
+    private fun guessLang(text: String, fallback: String): String {
+        val t = text.lowercase()
+        return when {
+            Regex("[іїєґ]").containsMatchIn(t) -> "uk"
+            Regex("[ыэъё]").containsMatchIn(t) -> "ru"
+            fallback == "uk" -> "uk"
+            else -> "ru"
+        }
+    }
+
     private fun tr(s: String) = if (lang == "uk") UK_LOCAL[s] ?: s else s
+    private fun trf(s: String, arg: String) = tr(s).format(arg)
 
     // ------------------------------------------------------------ обработка
     private fun process(text: String, l: String) {
@@ -355,17 +523,102 @@ class KasperService : Service() {
                 if (!running) return@post
                 if (silent) { startWake(); return@post }
                 val spoken = if (l == "uk") UK_LOCAL[say] ?: say else say
-                replyListener?.invoke(text, spoken)
-                action?.let { doAction(it) }
-                speakNow(spoken, sayLang) { if (expect) startCommand(null) else startWake() }
+                if (spoken.isNotBlank()) replyListener?.invoke(text, spoken)
+                val after: () -> Unit = { if (expect) listenCommand(null) else startWake() }
+                val a = action
+                if (a != null) runAction(a, spoken, sayLang, after)
+                else speakNow(spoken, sayLang, after)
             }
         }
     }
 
-    private fun doAction(a: JSONObject) {
-        if (a.optString("type") == "wol") {
-            val mac = a.optString("mac")
-            io.execute { try { Wol.send(mac) } catch (e: Exception) {} }
+    private fun runAction(a: JSONObject, say: String, sayLang: String, after: () -> Unit) {
+        when (a.optString("type")) {
+            "wol" -> {
+                val mac = a.optString("mac")
+                io.execute { try { Wol.send(mac) } catch (e: Exception) {} }
+                speakNow(say, sayLang, after)
+            }
+            "alarm", "timer" -> {
+                Alarms.add(this, a.optString("type"), a.optLong("at") * 1000, a.optString("label"))
+                speakNow(say, sayLang, after)
+            }
+            "alarm_cancel" -> {
+                Alarms.cancel(this, a.optString("kind", "alarm"))
+                speakNow(say, sayLang, after)
+            }
+            "media" -> {
+                val cmd = a.optString("cmd")
+                if (cmd == "play") speakNow(say, sayLang) { PhoneActions.media(this, cmd); after() }
+                else { PhoneActions.media(this, cmd); speakNow(say, sayLang, after) }
+            }
+            "volume" -> {
+                val cmd = a.optString("cmd")
+                if (cmd == "mute") speakNow(say, sayLang) { PhoneActions.volume(this, cmd, 0); after() }
+                else { PhoneActions.volume(this, cmd, a.optInt("value", 50)); speakNow(say, sayLang, after) }
+            }
+            "torch" -> {
+                val ok = PhoneActions.torch(this, a.optBoolean("on", true))
+                speakNow(if (ok) say else tr("Не получилось включить фонарик."), sayLang, after)
+            }
+            "lang" -> {
+                val v = a.optString("value", "ru")
+                prefs.lang = v
+                lang = v
+                speakNow(say, v, after)
+            }
+            "open" -> {
+                val name = a.optString("name")
+                io.execute {
+                    val app = try { PhoneActions.findApp(this, name) } catch (e: Exception) { null }
+                    main.post {
+                        if (app == null) { speakNow(trf("Не нашёл приложение «%s».", name), sayLang, after); return@post }
+                        val opened = PhoneActions.openApp(this, app)
+                        speakNow(if (opened) trf("Открываю %s.", app.label)
+                            else trf("Нажми на уведомление, чтобы открыть %s. Чтобы открывать сразу, разреши «Поверх других окон» в Каспере.", app.label),
+                            sayLang, after)
+                    }
+                }
+            }
+            "call" -> {
+                val name = a.optString("name")
+                if (!PhoneActions.hasCallPerms(this)) {
+                    speakNow(tr("Разреши доступ к контактам и звонкам: открой приложение Каспер и нажми «Звонки по контактам»."), sayLang, after)
+                    return
+                }
+                io.execute {
+                    val c = try { PhoneActions.findContact(this, name) } catch (e: Exception) { null }
+                    main.post {
+                        if (c == null) { speakNow(trf("Не нашёл контакт «%s».", name), sayLang, after); return@post }
+                        askConfirm(trf("Позвонить: %s?", c.name)) {
+                            speakNow(tr("Звоню.")) {
+                                PhoneActions.call(this, c.number)
+                                startWake()
+                            }
+                        }
+                    }
+                }
+            }
+            else -> speakNow(say, sayLang, after)
+        }
+    }
+
+    /** Спросить «да/нет». Подтверждение слушаем офлайн (быстро). */
+    private fun askConfirm(question: String, onYes: () -> Unit) {
+        pendingYes = onYes
+        speakNow(question + " " + tr("Скажи «да» или «нет».")) {
+            mode = Mode.CONFIRM
+            needReset = true
+            listening = true
+            setStatus("Жду «да» или «нет»…")
+            val token = Any()
+            commandToken = token
+            main.postDelayed({
+                if (commandToken === token && mode == Mode.CONFIRM) {
+                    pendingYes = null
+                    speakNow(tr("Хорошо, не звоню.")) { startWake() }
+                }
+            }, 8000)
         }
     }
 
@@ -405,6 +658,16 @@ class KasperService : Service() {
     }
 
     // ------------------------------------------------------------ голос
+    private fun sentences(text: String): List<String> {
+        val parts = text.trim().split(Regex("(?<=[.!?…;])\\s+"))
+        val out = mutableListOf<String>()
+        for (p in parts) {
+            if (out.isNotEmpty() && out.last().length < 25) out[out.size - 1] = out.last() + " " + p
+            else out.add(p)
+        }
+        return out.filter { it.isNotBlank() }
+    }
+
     private fun speakNow(text: String, l: String = lang, next: (() -> Unit)? = null) {
         listening = false
         mode = Mode.SPEAKING
@@ -415,15 +678,23 @@ class KasperService : Service() {
         if (text.isBlank()) { done(); return }
         speaker.execute {
             try {
-                val v = voices[l] ?: voices["ru"]
+                val v = voices[l] ?: if (l == "ru" || l == "uk") voices["ru"] else null
                 if (v != null) {
-                    val audio = v.generate(text, sids[l] ?: 0, 1.0f)
-                    playPcm(audio.samples, audio.sampleRate)
+                    val sid = sids[l] ?: 0
+                    // пока звучит одна фраза, следующая уже готовится
+                    val jobs: List<Future<GeneratedAudio>> = sentences(text).map { p ->
+                        generator.submit<GeneratedAudio> { v.generate(p, sid, 1.0f) }
+                    }
+                    for (j in jobs) {
+                        val audio = j.get()
+                        if (seq != speakSeq) break
+                        playPcm(audio.samples, audio.sampleRate)
+                    }
                 } else {
-                    sysSpeakBlocking(text)
+                    sysSpeakBlocking(text, l)
                 }
             } catch (e: Throwable) {
-                // не получилось озвучить — идём дальше
+                Log.w(TAG, "озвучка", e)
             }
             done()
         }
@@ -445,19 +716,21 @@ class KasperService : Service() {
         try {
             track.write(samples, 0, samples.size, AudioTrack.WRITE_BLOCKING)
             track.play()
-            Thread.sleep(samples.size * 1000L / rate + 150)
+            Thread.sleep(samples.size * 1000L / rate + 60)
         } finally {
             try { track.stop() } catch (e: Exception) {}
             track.release()
         }
     }
 
-    private fun sysSpeakBlocking(text: String) {
+    private fun sysSpeakBlocking(text: String, l: String) {
         val t = sysTts ?: return
+        try { t.language = Locale.forLanguageTag(l) } catch (e: Exception) {}
         t.speak(text, TextToSpeech.QUEUE_FLUSH, null, "k")
         Thread.sleep(300)
         var waited = 0
         while (t.isSpeaking && waited < 30000) { Thread.sleep(100); waited += 100 }
+        try { t.language = Locale("ru", "RU") } catch (e: Exception) {}
     }
 
     private fun beep() {

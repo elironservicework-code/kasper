@@ -683,7 +683,9 @@ class KasperService : Service() {
                     val sid = sids[l] ?: 0
                     // пока звучит одна фраза, следующая уже готовится
                     val jobs: List<Future<GeneratedAudio>> = sentences(text).map { p ->
-                        generator.submit<GeneratedAudio> { v.generate(p, sid, 1.0f) }
+                        // украинский голос понимает только строчные буквы и обычный апостроф
+                        val t = if (l == "uk") p.lowercase().replace('ʼ', '\'').replace('’', '\'') else p
+                        generator.submit<GeneratedAudio> { v.generate(t, sid, 1.0f) }
                     }
                     for (j in jobs) {
                         val audio = j.get()

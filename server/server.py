@@ -264,6 +264,7 @@ class Handler(BaseHTTPRequestHandler):
             from services import LLMBusy
             brain = self.server.brain
             brain.llm.cool_until = 0
+            brain.llm.model_cool = {}
             try:
                 answer = brain.llm.ask(kcfg.get(), [], "Скажи одной короткой фразой, что ты на связи.")
                 return self._send(200, {"ok": True, "say": answer})

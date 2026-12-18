@@ -48,6 +48,21 @@ jobs:
           curl -fsSL -o tuk.tar.bz2 $B/vits-piper-uk_UA-ukrainian_tts-medium.tar.bz2
           tar xjf tuk.tar.bz2
           mv vits-piper-uk_UA-ukrainian_tts-medium $M/voice-uk
+          # украинский голос читает буквы, а не звуки — помечаем это в модели
+          python -m pip install -q onnx
+          python - "$M/voice-uk" <<'PY'
+          import glob, sys, onnx
+          path = glob.glob(sys.argv[1] + "/*.onnx")[0]
+          m = onnx.load(path)
+          new = {"frontend": "characters", "add_blank": "1", "use_eos_bos": "1", "bos_id": "1", "eos_id": "2", "blank_id": "0"}
+          keep = [p for p in m.metadata_props if p.key not in new]
+          del m.metadata_props[:]
+          m.metadata_props.extend(keep)
+          for k, v in new.items():
+              e = m.metadata_props.add(); e.key = k; e.value = v
+          onnx.save(m, path)
+          print("voice-uk: characters frontend")
+          PY
           ls $M/*
           grep -o '"speaker_id_map"[^}]*}' $M/voice-uk/*.json || true
 

@@ -98,6 +98,7 @@ class Handler(BaseHTTPRequestHandler):
             cfg = kcfg.get()
             return self._send(200, {"ok": True, "name": "Каспер", "version": VERSION,
                                     "llm": bool(cfg.get("gemini_api_key")), "city": cfg.get("city"),
+                                    "roapp": bool(cfg.get("roapp_api_key")),
                                     "llm_error": self.server.brain.llm.last_error})
         if u.path == "/api/reminders/due":
             device = (qs.get("device", ["unknown"])[0])[:40]
@@ -185,13 +186,26 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/config":
             cfg = dict(kcfg.get())
             changed = []
-            for name in ("gemini_api_key", "city"):
+            for name in ("gemini_api_key", "city", "roapp_api_key"):
                 if name in body:
                     cfg[name] = str(body[name]).strip()[:200]
                     changed.append(name)
             if changed:
                 kcfg.save(cfg)
             return self._send(200, {"ok": True, "changed": changed})
+        if u.path == "/api/crm_test":
+            ro = self.server.brain.crm_ro
+            if not ro.configured():
+                return self._send(200, {"ok": False, "error": "ключ RO App не введён"})
+            try:
+                sts = ro.statuses()
+                orders = ro.orders(sort="-modified_at")
+                sample = orders[0] if orders else {}
+                return self._send(200, {"ok": True, "statuses": [s["name"] for s in sts][:15],
+                                        "sample": ro.describe(sample) if sample else "заказов нет",
+                                        "fields": sorted(sample.keys())[:40] if isinstance(sample, dict) else []})
+            except Exception as e:
+                return self._send(200, {"ok": False, "error": str(e)[:200]})
         if u.path == "/api/llm_test":
             from services import LLMBusy
             brain = self.server.brain

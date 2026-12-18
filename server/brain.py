@@ -6,6 +6,7 @@ from collections import deque
 from datetime import datetime
 
 import services
+import skills
 import lang_uk
 from rutext import normalize, parse_reminder, say_time, say_when, short_speech
 
@@ -15,9 +16,10 @@ WEEKDAYS = ["понедельник", "вторник", "среда", "четв�
 MONTHS = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа",
           "сентября", "октября", "ноября", "декабря"]
 
-HELP = ("Я умею: говорить время и дату, записывать и читать заметки, ставить напоминания, "
-        "рассказывать погоду и искать в интернете. Например: «напомни через десять минут "
-        "выключить чайник».")
+HELP = ("Я умею: время и дата, заметки, напоминания, будильник и таймер, погода, курс валют, "
+        "новости, перевод, калькулятор, поиск в интернете, звонки, музыка и громкость, фонарик, "
+        "открыть приложение, а на компьютере ещё браузер, папки, блокировку и выключение. "
+        "Например: «поставь таймер на пять минут».")
 NO_LLM = ("Свободный разговор включим чуть позже, когда подключим бесплатный ИИ. "
           "А пока я умею: время, заметки, напоминания, погода и поиск.")
 BUSY = "Умный режим сейчас занят. Команды выполняю: время, заметки, напоминания, погода и поиск."
@@ -26,8 +28,9 @@ YES = {"да", "ага", "конечно", "давай", "подтверждаю
 NO = {"нет", "не надо", "отмена", "не", "стоп", "отбой"}
 
 
-def R(say, intent, expect_reply=False, action=None):
-    return {"say": say, "intent": intent, "expect_reply": expect_reply, "action": action}
+def R(say, intent, expect_reply=False, action=None, **extra):
+    """Ответ мозга. extra: lang — язык ответа, raw — текст уже на нужном языке (не переводить)."""
+    return {"say": say, "intent": intent, "expect_reply": expect_reply, "action": action, **extra}
 
 
 class Brain:
@@ -38,11 +41,14 @@ class Brain:
         self.pending = {}   # device -> (kind, data, expires)
         self.lang = "ru"
         self.history = {}   # device -> (deque, last_ts)
+        self.send_to_pc = None   # функция(action, device=None) -> сколько компьютеров получили
+        self.raw_text = ""
 
     # ------------------------------------------------------------
     def handle(self, text, device="unknown", lang="ru"):
         cfg = self.get_cfg()
         self.lang = "uk" if lang == "uk" else "ru"
+        self.raw_text = text
         if self.lang == "uk":
             t = lang_uk.to_ru(normalize(lang_uk.prep(text)))
         else:
@@ -58,8 +64,8 @@ class Brain:
             if res:
                 return res
 
-        for fn in (self._small, self._time, self._reminders, self._notes,
-                   self._weather, self._wake_pc, self._search):
+        for fn in (self._small, self._time, self._wake_pc, self._device, self._reminders,
+                   self._notes, self._weather, self._skills, self._open, self._search):
             res = fn(t, text, device, cfg)
             if res:
                 log.info("intent=%s device=%s", res["intent"], device)
@@ -101,6 +107,28 @@ class Brain:
                 return R("Не понял время. Попробуй ещё раз: например, в шесть вечера.",
                          "reminder_need_time")
             return self._make_reminder(due, data, device)
+        if kind == "alarm_when":
+            due = skills.parse_alarm(self._p(raw), datetime.now())
+            if not due and len(t.split()) > 2:
+                return None   # похоже на новую команду
+            if not due:
+                return R("Не понял время. Скажи, например: на семь утра.", "alarm_need_time")
+            return R(**skills.alarm_reply(due, datetime.now()))
+        if kind == "timer_when":
+            due = skills.parse_timer(self._p(raw), datetime.now())
+            if not due and len(t.split()) > 2:
+                return None
+            if not due:
+                return R("Не понял. Скажи, например: на пять минут.", "timer_need_time")
+            return R(**skills.timer_reply(due, datetime.now()))
+        if kind == "call_who":
+            if t in NO:
+                return R("Хорошо.", "call_cancel")
+            return R(**skills.call_reply(t))
+        if kind == "confirm_pc":
+            if t in YES:
+                return self._pc_remote(data)
+            return R("Хорошо, не трогаю компьютер.", "pc_cancel")
         if kind == "confirm_delete_note":
             if t in YES:
                 self.store.delete_note(data[0])
@@ -264,7 +292,7 @@ class Brain:
             prompt = (f"Вопрос пользователя: {question or q}\nРезультаты поиска:\n{ctx}\n"
                       "Ответь на вопрос по этим результатам в 2–3 коротких предложениях для озвучки.")
             try:
-                return R(self.llm.ask(cfg, [], prompt, lang=self.lang), "search_llm")
+                return R(self.llm.ask(cfg, [], prompt, lang=self.lang), "search_llm", raw=True)
             except services.LLMBusy:
                 pass
         return R("Вот что нашёл: " + short_speech(results[0]["snippet"]), "search")
@@ -285,7 +313,69 @@ class Brain:
         hist.append(("user", raw))
         hist.append(("model", answer))
         self.history[device] = (hist, time.time())
-        return R(answer, "chat")
+        return R(answer, "chat", raw=True)
+
+    # ---------------- команды устройствам ----------------
+    def _device(self, t, raw, device, cfg):
+        res = skills.device_command(t, device, datetime.now(),
+                                    lambda kind: self._ask_more(device, kind))
+        if not res:
+            return None
+        a = res.get("action") or {}
+        if a.get("type") == "pc" and not device.startswith("pc"):
+            cmd = a["cmd"]
+            if cmd in ("shutdown", "restart"):
+                self._ask_more(device, "confirm_pc", cmd)
+                q = "Выключить компьютер?" if cmd == "shutdown" else "Перезагрузить компьютер?"
+                return R(q + " Скажи «да» или «нет».", "pc_confirm", expect_reply=True)
+            return self._pc_remote(cmd)
+        return R(**res)
+
+    def _pc_remote(self, cmd):
+        n = self.send_to_pc({"type": "pc", "cmd": cmd, "remote": True}) if self.send_to_pc else 0
+        if not n:
+            return R("Компьютер сейчас не на связи. Проверь, что Каспер на нём запущен.", "pc_offline")
+        say = {"lock": "Блокирую компьютер.", "shutdown": "Выключаю компьютер через минуту.",
+               "restart": "Перезагружаю компьютер через минуту.", "sleep": "Усыпляю компьютер.",
+               "cancel_shutdown": "Отменяю выключение компьютера."}.get(cmd, "Готово.")
+        return R(say, f"pc_remote_{cmd}")
+
+    def _open(self, t, raw, device, cfg):
+        res = skills.open_command(t, device)
+        if not res:
+            return None
+        if device != "phone" and not device.startswith("pc"):
+            return R("Открывать приложения я умею на телефоне и компьютере.", "open_not_here")
+        return R(**res)
+
+    # ---------------- полезное ----------------
+    def _skills(self, t, raw, device, cfg):
+        uk = self.lang == "uk"
+        if skills.is_briefing(t):
+            return R(skills.briefing(self.store, cfg, self.lang), "briefing")
+        if skills.is_currency(t):
+            try:
+                return R(skills.currency(t), "currency")
+            except Exception:
+                return R("Не получилось узнать курс. Похоже, нет связи с НБУ.", "currency_error")
+        if skills.is_news(t):
+            try:
+                return R(skills.news(self.lang, cfg), "news", raw=True)
+            except Exception:
+                return R("Не получилось загрузить новости.", "news_error")
+        raw_norm = normalize(lang_uk.prep(raw))
+        tr = skills.parse_translate(raw_norm)
+        if tr:
+            code, name, text = tr
+            try:
+                out = skills.translate(text, code, name, cfg, self.llm, self.lang)
+            except Exception:
+                return R("Не получилось перевести. Похоже, нет связи с интернетом.", "translate_error")
+            return R(out, "translate", lang=code, raw=True)
+        val = skills.calc(raw, uk)
+        if val is not None:
+            return R(skills.say_number(val), "calc")
+        return None
 
     # ------------------------------------------------------------
     def due_reminders(self, device):

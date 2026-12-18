@@ -13,7 +13,9 @@ import android.text.InputType
 import android.util.TypedValue
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.speech.SpeechRecognizer
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -42,6 +44,11 @@ class MainActivity : AppCompatActivity() {
     private val perms = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { res ->
         if (res[Manifest.permission.RECORD_AUDIO] == true) startKasper()
         else toast("Без доступа к микрофону Каспер не услышит тебя.")
+    }
+
+    private val callPerms = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { res ->
+        if (res.values.all { it }) toast("Готово ✅ Скажи: «Каспер… позвони маме».")
+        else toast("Без этого разрешения Каспер не сможет звонить.")
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -103,7 +110,22 @@ class MainActivity : AppCompatActivity() {
         button("Разрешить работу без ограничений батареи") { askBattery() }
         button("Открыть настройки Каспера в телефоне") { openAppSettings() }
 
-        header("3. Тихий режим: написать текстом")
+        header("3. Дополнительные возможности")
+        note("Как говорить: «Каспер» → короткий сигнал → команда. По-русски можно и сразу одной фразой.")
+        col.addView(CheckBox(this).apply {
+            text = "Распознавать команды через Google (точнее, понимает украинский)"
+            isChecked = Prefs(this@MainActivity).google
+            setOnCheckedChangeListener { _, v -> Prefs(this@MainActivity).google = v }
+        })
+        if (!SpeechRecognizer.isRecognitionAvailable(this))
+            note("⚠️ Распознавание Google на этом телефоне недоступно — нужно приложение Google. Пока работает офлайн-распознавание.")
+        button("Звонки по контактам") {
+            callPerms.launch(arrayOf(Manifest.permission.READ_CONTACTS, Manifest.permission.CALL_PHONE))
+        }
+        button("Открывать приложения голосом") { askOverlay() }
+        note("Если приложения всё равно не открываются: «Открыть настройки Каспера в телефоне» → «Другие разрешения» → включи «Отображать всплывающие окна, когда запущено в фоне».")
+
+        header("4. Тихий режим: написать текстом")
         textInput = EditText(this).apply {
             hint = "Например: напомни через 10 минут…"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
@@ -189,6 +211,14 @@ class MainActivity : AppCompatActivity() {
                     catch (e: Exception) { Offline.answer(t) ?: "Нет связи с сервером." }
             runOnUiThread { dialogView.text = "Ты: $t\nКаспер: $a" }
         }
+    }
+
+    private fun askOverlay() {
+        if (Settings.canDrawOverlays(this)) { toast("Уже разрешено ✅"); return }
+        try {
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+            toast("Включи «Поверх других окон» для Каспера.")
+        } catch (e: Exception) { openAppSettings() }
     }
 
     private fun askBattery() {

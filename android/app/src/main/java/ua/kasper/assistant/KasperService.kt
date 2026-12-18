@@ -59,7 +59,7 @@ class KasperService : Service() {
         const val ACTION_LISTEN = "ua.kasper.LISTEN"
         const val ACTION_TEXT = "ua.kasper.TEXT"
         const val EXTRA_TEXT = "text"
-        const val DEVICE = "phone"
+        @Volatile var DEVICE = "phone"
         const val RATE = 16000
 
         @Volatile var running = false
@@ -137,6 +137,7 @@ class KasperService : Service() {
     override fun onCreate() {
         super.onCreate()
         prefs = Prefs(this)
+        DEVICE = prefs.deviceId
         lang = prefs.lang
         Notifs.channels(this)
         try {
@@ -157,6 +158,7 @@ class KasperService : Service() {
         setStatus("Готовлю распознавание и голоса… (первый раз 1–2 минуты)")
         io.execute { loadModels() }
         poller.scheduleWithFixedDelay({ pollReminders() }, 10, 30, TimeUnit.SECONDS)
+        poller.scheduleWithFixedDelay({ pollInbox() }, 5, 5, TimeUnit.SECONDS)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -619,6 +621,39 @@ class KasperService : Service() {
                     speakNow(tr("Хорошо, не звоню.")) { startWake() }
                 }
             }, 8000)
+        }
+    }
+
+    // ------------------------------------------------------------ команды с других устройств
+    private fun pollInbox() {
+        if (!running) return
+        val api = Api.fromPrefs(this) ?: return
+        try {
+            val items = api.inbox(DEVICE)
+            for (i in 0 until items.length()) {
+                val a = items.getJSONObject(i)
+                main.post { runRemote(a) }
+            }
+        } catch (e: Exception) {
+            // нет связи — попробуем позже
+        }
+    }
+
+    private fun runRemote(a: JSONObject) {
+        try {
+            when (a.optString("type")) {
+                "media" -> PhoneActions.media(this, a.optString("cmd"))
+                "volume" -> PhoneActions.volume(this, a.optString("cmd"), a.optInt("value", 50))
+                "torch" -> PhoneActions.torch(this, a.optBoolean("on", true))
+                "alarm", "timer" -> Alarms.add(this, a.optString("type"), a.optLong("at") * 1000, a.optString("label"))
+                "alarm_cancel" -> Alarms.cancel(this, a.optString("kind", "alarm"))
+                "open" -> io.execute {
+                    val app = try { PhoneActions.findApp(this, a.optString("name")) } catch (e: Exception) { null }
+                    if (app != null) main.post { PhoneActions.openApp(this, app) }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "remote action", e)
         }
     }
 

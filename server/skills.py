@@ -378,7 +378,7 @@ def device_command(t, device, now, ask_more):
     """Команды, которые выполняет само устройство. Возвращает dict ответа или None.
     ask_more(kind) — запомнить, что ждём уточнение."""
     is_pc = device.startswith("pc")
-    is_phone = device == "phone"
+    is_phone = device.startswith("phone")
 
     # ---------- будильник ----------
     if re.search(r"(отмени|выключи|убери|удали|останови|сними)\s+(все\s+)?(будильник\w*|таймер\w*)", t):

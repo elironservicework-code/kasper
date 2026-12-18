@@ -275,21 +275,21 @@ class Whisper:
         """pcm16: bytes 16 кГц моно. Возвращает (текст, язык)."""
         import numpy as np
         audio = np.frombuffer(pcm16, dtype=np.int16).astype(np.float32) / 32768.0
-        lang = prefer
-        try:
-            _, _, probs = self.model.detect_language(audio)
-            p = dict(probs)
-            pru, puk = p.get("ru", 0.0), p.get("uk", 0.0)
-            if prefer == "ru":
-                pru += 0.05
-            else:
-                puk += 0.05
-            lang = "uk" if puk > pru else "ru"
-        except Exception:
-            log.exception("определение языка")
-        segs, _ = self.model.transcribe(audio, language=lang, beam_size=1, vad_filter=False,
-                                        without_timestamps=True, condition_on_previous_text=False,
-                                        initial_prompt="Каспер.")
+        opts = dict(beam_size=1, best_of=1, temperature=0.0, vad_filter=False, without_timestamps=True,
+                    condition_on_previous_text=False, initial_prompt="Каспер.")
+        # Один проход: язык определяется по тому же разбору звука, что и текст (раньше было два прохода).
+        segs, info = self.model.transcribe(audio, language=None, **opts)
+        lang = info.language
+        probs = dict(getattr(info, "all_language_probs", None) or [])
+        if lang in ("ru", "uk") and probs:
+            pru, puk = probs.get("ru", 0.0), probs.get("uk", 0.0)
+            # почти ничья — верим языку, на котором говорили до этого
+            if lang != prefer and abs(pru - puk) < 0.05:
+                lang = prefer
+                segs, _ = self.model.transcribe(audio, language=lang, **opts)
+        elif lang not in ("ru", "uk"):
+            lang = prefer
+            segs, _ = self.model.transcribe(audio, language=lang, **opts)
         text = " ".join(x.text.strip() for x in segs).strip()
         return text, lang
 
@@ -460,7 +460,10 @@ class Kasper:
         if self.mode == "wake":
             if not any(WAKE_RE.search(t or "") for t in [text, *(all_texts or {}).values()]):
                 return
-            text, lang = self.accurate(text, lang)
+            # Сказали только «Каспер» — сразу пищим и слушаем команду, без лишнего распознавания.
+            quick = WAKE_ANY_RE.search(text)
+            if not (quick and len(text[quick.end():].strip(" ,.!?—-")) < 2):
+                text, lang = self.accurate(text, lang)
             m = WAKE_ANY_RE.search(text)
             if m:
                 rest = text[m.end():].strip(" ,.!?—-")
@@ -470,7 +473,7 @@ class Kasper:
             if len(rest) >= 2:
                 self.handle(rest, True, lang)
             else:
-                self.start_command("Слушаю")
+                self.start_command(None)
         elif self.mode == "command":
             text, lang = self.accurate(text, lang)
             self.lang = lang

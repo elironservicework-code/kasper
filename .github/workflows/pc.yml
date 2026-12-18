@@ -47,6 +47,13 @@ jobs:
           ls $M/*
           grep -o '"speaker_id_map"[^}]*}' $M/voice-uk/*.json || true
 
+      - name: DLL list (for diagnostics)
+        shell: pwsh
+        run: |
+          Get-ChildItem dist\Kasper\_internal -Filter *.dll | Select-Object -ExpandProperty Name
+          Write-Output "--- vosk"
+          Get-ChildItem dist\Kasper\_internal\vosk | Select-Object -ExpandProperty Name
+
       - name: Self-test
         shell: pwsh
         run: |

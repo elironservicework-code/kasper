@@ -45,6 +45,9 @@
 <div class="quick"><button id="llmtest">Проверить ИИ</button></div>
 <p class="sub">Подключить компьютер: введи 6 цифр, которые показывает Каспер на ПК.</p>
 <div class="row"><input id="pcode" inputmode="numeric" maxlength="6" placeholder="Код с компьютера"><button id="pbtn">Подключить</button></div>
+<p class="sub">RO App: ключ из RO App → Настройки → API. Вставь его сюда (не пиши ключ в чат).</p>
+<div class="row"><input id="rk" type="password" placeholder="Ключ RO App" autocomplete="off"><button id="rks">Сохранить</button></div>
+<div class="quick"><button id="crmtest">Проверить RO App</button></div>
 <p class="sub">Город для погоды по умолчанию.</p>
 <div class="row"><input id="city" placeholder="Например: Киев"><button id="cs">Сохранить</button></div>
 <script>
@@ -126,6 +129,21 @@
       document.getElementById('gk').value = '';
       add('Ключ ИИ сохранён ✅ Нажми «Проверить ИИ».', 'k');
     }).catch(function () { add('Не удалось сохранить ключ.', 'err'); });
+  };
+  document.getElementById('rks').onclick = function () {
+    var v = document.getElementById('rk').value.trim();
+    if (!v) return;
+    post('/api/config', {roapp_api_key: v}).then(function () {
+      document.getElementById('rk').value = '';
+      add('Ключ RO App сохранён ✅ Нажми «Проверить RO App».', 'k');
+    }).catch(function () { add('Не удалось сохранить ключ.', 'err'); });
+  };
+  document.getElementById('crmtest').onclick = function () {
+    add('Проверяю RO App…', 'me');
+    post('/api/crm_test', {}).then(function (j) {
+      if (j.ok) { add('RO App подключён ✅ Статусы: ' + j.statuses.join(', ') + '. Последний заказ: ' + j.sample + ' [поля: ' + j.fields.join(', ') + ']', 'k'); }
+      else { add('RO App не ответил ❌ ' + j.error, 'err'); }
+    }).catch(function () { add('Нет связи с сервером.', 'err'); });
   };
   document.getElementById('cs').onclick = function () {
     var v = document.getElementById('city').value.trim();

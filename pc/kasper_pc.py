@@ -63,6 +63,56 @@ NAME_HINT_RE = re.compile(r"(назов|назв|переимену|перейм
                           r"(имя|название|назву)|присвой|называется|називається)"
                           r".{0,25}(устройств|пристр|компь?ютер|комп.?ютер|ноутбук|ноут\b|пк\b)")
 WAKE_ANY_RE = re.compile(r"(касп[еэиі]р\w*|kasper\w*|casper\w*|гаспер\w*)", re.I)
+
+# ---------- своё слово пробуждения, разговор без «Каспер», режим «не слушай»
+NUM_WORDS = {"0": "ноль", "1": "один", "2": "два", "3": "три", "4": "четыре", "5": "пять", "6": "шесть",
+             "7": "семь", "8": "восемь", "9": "девять", "10": "десять"}
+STOP_DIALOG_RE = re.compile(r"^(замолчи|помолчи|хватит|конец разговора|отбой|все спасибо|всё спасибо|спасибо все|"
+                            r"спасибо всё|можешь идти|свободен|замовкни|досить|дякую все|дякую всё)\b")
+DEFAULT_SLEEP = ["не слушай", "не слушай меня", "спи", "режим сна", "отдохни", "не слухай", "не слухай мене"]
+DEFAULT_WAKEUP = ["проснись", "просыпайся", "прокинься", "слушай меня", "я вернулся"]
+
+
+def phrase_norm(s):
+    s = re.sub(r"[^\w\s]", " ", (s or "").lower().replace("ё", "е"))
+    return [NUM_WORDS.get(w, w) for w in s.split()]
+
+
+def _wmatch(w, tok):
+    if w == tok:
+        return True
+    if re.match(r"касп[еэиі]р|kasper|casper", w):
+        return bool(re.match(r"(касп[еэиі]р|kasper|casper|гаспер)", tok))
+    if len(w) <= 3 or len(tok) < 3 or tok[0] != w[0]:
+        return tok == w
+    import difflib
+    return difflib.SequenceMatcher(None, w[:6], tok[:6]).ratio() >= 0.7
+
+
+def find_phrase(phrase, text):
+    """Ищет фразу в тексте (с поправкой на окончания). → (начало, конец) в словах или None."""
+    pw, tw = phrase_norm(phrase), phrase_norm(text)
+    n = len(pw)
+    if not n:
+        return None
+    for i in range(len(tw) - n + 1):
+        if all(_wmatch(pw[k], tw[i + k]) for k in range(n)):
+            return i, i + n
+    return None
+
+
+def sleep_minutes(text):
+    t = " ".join(phrase_norm(text))
+    if re.search(r"полчаса|пів години", t):
+        return 30
+    m = re.search(r"(\d+|один|два|три|четыре|пять|десять)\s*(минут|мин|хвилин|час|годин)", t)
+    if m:
+        n = {"один": 1, "два": 2, "три": 3, "четыре": 4, "пять": 5, "десять": 10}.get(m.group(1))
+        n = n or int(m.group(1))
+        return n * 60 if m.group(2).startswith(("час", "годин")) else n
+    if re.search(r"\bчас\b|годину", t):
+        return 60
+    return 0
 YES = {"да", "ага", "конечно", "давай", "подтверждаю", "выполняй", "угу", "да да", "делай",
        "так", "звісно", "авжеж", "підтверджую", "виконуй", "так так"}
 
@@ -299,6 +349,9 @@ class Kasper:
         self.voice = Voice()
         self.mode = "wake"          # wake / command / confirm / busy
         self.cmd_deadline = 0
+        self.in_dialog = False
+        self.dialog_quiet = False
+        self.sleep_until = 0
         self.pending = None         # план, ждущий «да»
         self.last_undo = None
         self.muted = False
@@ -375,7 +428,7 @@ class Kasper:
             try:
                 with sd.RawInputStream(samplerate=16000, blocksize=4000, dtype="int16",
                                        channels=1, callback=cb):
-                    self.ui.status("Жду слово «Каспер»")
+                    self.ui.status(self.wait_text())
                     self.say("Каспер на связи.", "ru")
                     while self.running:
                         try:
@@ -422,13 +475,48 @@ class Kasper:
             self.pending = None
             self.mode = "wake"
             self.say("Не дождался ответа, ничего не делаю.")
+        elif self.in_dialog and self.dialog_quiet:
+            self.mode = "wake"                 # разговор закончился тишиной — просто ждём слово пробуждения
+            self.in_dialog = False
         else:
             self.mode = "wake"
+            self.in_dialog = False
             self.say("Не расслышал.")
-        self.ui.status("Жду слово «Каспер»")
+        self.ui.status(self.wait_text())
+
+    def wait_text(self):
+        return f"Жду слово «{self.cfg.get('wake_phrase') or 'Каспер'}»"
+
+    def wakeup_phrases(self):
+        own = [x.strip() for x in (self.cfg.get("wakeup_phrase") or "").split(",") if x.strip()]
+        return own + DEFAULT_WAKEUP
+
+    def sleep_phrases(self):
+        own = [x.strip() for x in (self.cfg.get("sleep_phrase") or "").split(",") if x.strip()]
+        return own + DEFAULT_SLEEP
+
+    def go_sleep(self, text, voice):
+        mins = sleep_minutes(text)
+        self.sleep_until = time.time() + mins * 60 if mins else 0
+        self.in_dialog = False
+        wake = (self.wakeup_phrases() or ["Проснись"])[0]
+        msg = (f"Хорошо, не слушаю {mins} мин." if mins else "Хорошо, не слушаю.") + f" Скажи «{wake}», чтобы вернуть меня."
+        if voice:
+            self.say(msg)
+        else:
+            self.ui.show(f"Каспер: {msg}")
+        self.mode = "sleep"
+        self.ui.status("Не слушаю (сплю)")
+
+    def wake_up(self):
+        self.sleep_until = 0
+        self.mode = "wake"
+        self.say("Я снова слушаю.")
+        self.ui.status(self.wait_text())
 
     def start_command(self, prompt="Слушаю", mode="command"):
         self.mode = mode
+        self.dialog_quiet = prompt is None and mode == "command"
         if prompt:
             self.say(prompt)
         else:
@@ -475,19 +563,33 @@ class Kasper:
         if self.ringing.is_set() and re.search(r"стоп|хватит|выключи|досить|вимкни|тихо", text):
             self.ringing.clear()
             return
-        if self.mode == "wake":
-            if not any(WAKE_RE.search(t or "") for t in [text, *(all_texts or {}).values()]):
+        if self.mode == "sleep":
+            if self.sleep_until and time.time() > self.sleep_until:
+                self.wake_up()
                 return
-            # Сказали только «Каспер» — сразу пищим и слушаем команду, без лишнего распознавания.
-            quick = WAKE_ANY_RE.search(text)
-            if not (quick and len(text[quick.end():].strip(" ,.!?—-")) < 2):
+            for ph in self.wakeup_phrases():
+                if any(find_phrase(ph, t or "") for t in [text, *(all_texts or {}).values()]):
+                    self.wake_up()
+                    return
+            return
+        if self.mode == "wake":
+            wake = self.cfg.get("wake_phrase") or "Каспер"
+            hit = None
+            for t in [text, *(all_texts or {}).values()]:
+                hit = find_phrase(wake, t or "")
+                if hit:
+                    break
+            if not hit:
+                return
+            # Сказали только слово пробуждения — сразу пищим и слушаем команду, без лишнего распознавания.
+            h0 = find_phrase(wake, text)
+            if not (h0 and len(phrase_norm(text)) - h0[1] < 1):
                 text, lang = self.accurate(text, lang)
-            m = WAKE_ANY_RE.search(text)
-            if m:
-                rest = text[m.end():].strip(" ,.!?—-")
-            else:
-                rest = text.split(" ", 1)[1] if " " in text else ""
+            h = find_phrase(wake, text)
+            words = re.sub(r"[^\w\s-]", " ", text).split()
+            rest = " ".join(words[h[1]:]) if h else (text.split(" ", 1)[1] if " " in text else "")
             self.lang = lang
+            self.in_dialog = True
             if len(rest) >= 2:
                 self.handle(rest, True, lang)
             else:
@@ -500,10 +602,20 @@ class Kasper:
             self.handle_confirm(text)
 
     # ---------- обработка
-    def handle(self, text, voice=True, lang=None):
+    def handle(self, text, voice=True, lang=None, step=False):
         if lang is None:
             lang = "uk" if re.search(r"[іїєґ]", text.lower()) else "ru"
         self.lang = lang
+        low = " ".join(phrase_norm(text))
+        if not step and any(find_phrase(ph, text) for ph in self.sleep_phrases()) and len(phrase_norm(text)) <= 7:
+            self.ui.show(f"Ты: {text}")
+            self.go_sleep(text, voice)
+            return
+        if not step and STOP_DIALOG_RE.match(low):
+            self.ui.show(f"Ты: {text}")
+            self.in_dialog = False
+            self.reply("Хорошо.", voice)
+            return
         self.mode = "busy"
         self.ui.show(f"Ты: {text}")
         self.ui.status("Думаю…")
@@ -520,7 +632,8 @@ class Kasper:
             self.reply("Я ещё не подключён к серверу. Открой окно Каспера и подключи его.", voice)
             return
         try:
-            r = self.server.ask(text, lang)
+            # step=True — шаг выученной команды: сервер не должен снова превращать его в команду
+            r = self.server.ask(("#step " if step else "") + text, lang)
         except urllib.error.HTTPError as e:
             self.reply("Сервер не принял ключ. Подключи компьютер заново." if e.code == 401
                        else "Сервер ответил ошибкой.", voice)
@@ -534,7 +647,7 @@ class Kasper:
             return
         if r.get("silent"):
             self.mode = "wake"
-            self.ui.status("Жду слово «Каспер»")
+            self.ui.status(self.wait_text())
             return
         a = r.get("action")
         if a and self.do_action(a, r, voice):
@@ -549,7 +662,7 @@ class Kasper:
                 finally:
                     self.speaking.clear()
             self.mode = "wake"
-            self.ui.status("Жду слово «Каспер»")
+            self.ui.status(self.wait_text())
             return
         self.reply(r.get("say", "Готово."), voice, expect=r.get("expect_reply"), translate=False)
 
@@ -572,6 +685,24 @@ class Kasper:
         if t == "lang":
             self.lang = a.get("value", "ru")
             return False
+        if t == "steps":
+            # выученная команда или команда с другого устройства: выполняем по шагам здесь
+            steps = [x for x in (a.get("steps") or []) if str(x).strip()][:8]
+
+            def go():
+                time.sleep(0.2)
+                for st in steps:
+                    while self.speaking.is_set():
+                        time.sleep(0.2)
+                    try:
+                        self.handle(str(st), voice=True, step=True)
+                    except Exception:
+                        log.exception("шаг команды")
+                    time.sleep(0.4)
+            threading.Thread(target=go, daemon=True).start()
+            if say and voice and not remote:
+                self.say(say)
+            return True
         p = actions.server_action_plan(a, remote=remote)
         if p is None:
             return False
@@ -636,9 +767,13 @@ class Kasper:
             self.ui.show(f"Каспер: {text}")
         if expect and voice:
             self.start_command(None)
+        elif voice and self.in_dialog and self.cfg.get("conversation", True):
+            self.start_command(None)              # разговор продолжается без слова «Каспер»
+            self.cmd_deadline = time.time() + 8
         else:
             self.mode = "wake"
-            self.ui.status("Жду слово «Каспер»")
+            self.in_dialog = False
+            self.ui.status(self.wait_text())
 
     def run_plan(self, p, voice):
         if p.level == "open" or not p.run:
@@ -760,6 +895,12 @@ class UI:
         self.pair_var = tk.StringVar(value="")
         tk.Label(f, textvariable=self.pair_var, font=("Segoe UI", 11), wraplength=420,
                  justify="left", fg="#1a5fd1").pack(anchor="w")
+        tk.Button(f, text="Голос и разговор: слово пробуждения, «не слушай», «проснись»…",
+                  command=self.open_voice).pack(anchor="w", pady=(12, 0))
+        self.voice_var = tk.StringVar(value="")
+        tk.Label(f, textvariable=self.voice_var, font=("Segoe UI", 10), fg="#1a5fd1",
+                 wraplength=420, justify="left").pack(anchor="w")
+
         self.auto_var = tk.BooleanVar(value=True)
         tk.Checkbutton(f, text="Запускать вместе с Windows", variable=self.auto_var,
                        command=self.toggle_autostart).pack(anchor="w", pady=(8, 0))
@@ -836,6 +977,45 @@ class UI:
             return
         self.text_in.delete(0, "end")
         threading.Thread(target=self.k.handle, args=(t, False), daemon=True).start()
+
+    def load_voice(self):
+        if self.k:
+            self.voice_var.set(f"Слово пробуждения: «{self.k.cfg.get('wake_phrase') or 'Каспер'}».")
+
+    def open_voice(self):
+        if not self.k:
+            return
+        w = tk.Toplevel(self.root)
+        w.title("Каспер · голос и разговор")
+        w.geometry("460x420")
+        g = tk.Frame(w, padx=14, pady=12)
+        g.pack(fill="both", expand=True)
+        self.vars = {}
+        for key, label, default in (
+                ("wake_phrase", "Слово пробуждения этого компьютера (например: Каспер 1 или Ноут):", "Каспер"),
+                ("sleep_phrase", "Фраза «не слушай» (можно несколько через запятую):", "не слушай"),
+                ("wakeup_phrase", "Фраза «проснись» (можно несколько через запятую):", "проснись")):
+            tk.Label(g, text=label, font=("Segoe UI", 9), wraplength=420, justify="left").pack(anchor="w", pady=(6, 0))
+            v = tk.StringVar(value=self.k.cfg.get(key) or default)
+            tk.Entry(g, textvariable=v, font=("Segoe UI", 11)).pack(fill="x")
+            self.vars[key] = (v, default)
+        self.conv_var = tk.BooleanVar(value=bool(self.k.cfg.get("conversation", True)))
+        tk.Checkbutton(g, text="Продолжать разговор без слова пробуждения\n(закончить: «хватит» или «замолчи»)",
+                       variable=self.conv_var, justify="left").pack(anchor="w", pady=(8, 0))
+        tk.Label(g, text="«Не слушай 10 минут» — замолчит на 10 минут. «Не слушай» — до слова «проснись».",
+                 font=("Segoe UI", 9), wraplength=420, justify="left", fg="#555").pack(anchor="w", pady=(6, 0))
+        tk.Button(g, text="Сохранить", command=lambda: (self.save_voice(), w.destroy())).pack(anchor="w", pady=(10, 0))
+
+    def save_voice(self):
+        if not self.k:
+            return
+        for key, (v, default) in self.vars.items():
+            self.k.cfg[key] = v.get().strip() or default
+        self.k.cfg["conversation"] = bool(self.conv_var.get())
+        save_cfg(self.k.cfg)
+        if self.k.mode == "wake":
+            self.status(self.k.wait_text())
+        self.voice_var.set(f"Сохранено ✅ Теперь этот компьютер отзывается на «{self.k.cfg['wake_phrase']}».")
 
     def set_name(self):
         """Имя для обращения: «Каспер, сделай тише на домашнем ноутбуке». Имя Windows не меняется."""
@@ -927,7 +1107,7 @@ class UI:
 
             def toggle_mute(icon, item):
                 self.k.muted = not self.k.muted
-                self.status("Микрофон выключен" if self.k.muted else "Жду слово «Каспер»")
+                self.status("Микрофон выключен" if self.k.muted else self.k.wait_text())
 
             menu = pystray.Menu(
                 pystray.MenuItem("Открыть Каспера", lambda i, it: self.show_window(), default=True),
@@ -1013,6 +1193,7 @@ def main():
     k = Kasper(ui)
     ui.k = k
     ui.root.after(3000, ui.show_name)
+    ui.root.after(500, ui.load_voice)
     ui.auto_var.set(k.cfg.get("autostart", True))
     if k.cfg.get("base"):
         ui.addr.insert(0, k.cfg["base"].replace("http://", "").replace(":8765", ""))

@@ -846,7 +846,6 @@ class UI:
         self.root.geometry("460x640")
         # ошибки в кнопках не должны пропадать молча — пишем их в журнал
         self.root.report_callback_exception = lambda *a: log.error("ошибка в окне", exc_info=a)
-        self.new_build = None
         self.updating = False
         self.root.protocol("WM_DELETE_WINDOW", self.hide)
         self.calls = queue.Queue()
@@ -1024,22 +1023,24 @@ class UI:
         w.focus_force()
 
     # --- обновление программы
+    def _latest(self):
+        cfg = self.k.cfg if self.k else {}
+        return updater.latest(cfg.get("base"), cfg.get("key"))
+
     def check_update(self, silent=False):
         def go():
             try:
-                build, url, size = updater.latest()
+                i = self._latest()
             except Exception as e:
                 log.warning("проверка обновления: %s", e)
                 if not silent:
-                    self.later(lambda: self.upd_var.set("Не удалось проверить: нет связи с GitHub."))
+                    self.later(lambda: self.upd_var.set("Не удалось проверить: нет связи ни с сервером, ни с GitHub."))
                 return
-            if build > updater.BUILD:
-                self.new_build = (build, url, size)
-                mb = size // (1024 * 1024)
-
+            b = i["build"]
+            if b > updater.BUILD:
                 def f():
-                    self.upd_var.set(f"Есть новая версия №{build} ({mb} МБ). У тебя №{updater.BUILD}.")
-                    self.upd_btn.config(text=f"Обновить до №{build}")
+                    self.upd_var.set(f"Есть новая версия №{b}. У тебя №{updater.BUILD}.")
+                    self.upd_btn.config(text=f"Обновить до №{b}")
                 self.later(f)
             elif not silent:
                 self.later(lambda: self.upd_var.set(f"У тебя последняя версия ✅ (сборка №{updater.BUILD})"))
@@ -1048,39 +1049,44 @@ class UI:
     def update_click(self):
         if self.updating:
             return
-        if not self.new_build:
-            self.upd_var.set("Проверяю…")
-            self.check_update()
-            return
         if not getattr(sys, "frozen", False):
             self.upd_var.set("Обновление работает только в собранной программе (Kasper.exe).")
             return
-        build, url, size = self.new_build
         self.updating = True
         self.upd_btn.config(state="disabled")
+        self.upd_var.set("Проверяю…")
         tmp = os.path.join(DATA_DIR, "update")
+
+        def done(msg):
+            def f():
+                self.upd_var.set(msg)
+                self.upd_btn.config(state="normal")
+                self.updating = False
+            self.later(f)
 
         def go():
             try:
-                self.later(lambda: self.upd_var.set("Скачиваю… 0%"))
-                z = updater.download(url, size, tmp,
-                                     lambda p: self.later(lambda: self.upd_var.set(f"Скачиваю… {p}%")))
+                i = self._latest()
+                b = i["build"]
+                if b <= updater.BUILD:
+                    return done(f"У тебя последняя версия ✅ (сборка №{updater.BUILD})")
+                if not i["ready"]:
+                    return done(f"Есть версия №{b}. Сервер скачивает её себе: {i['progress']}%. "
+                                "Нажми ещё раз через пару минут.")
+                key = self.k.cfg.get("key") if (self.k and i["server"]) else None
+                z = updater.download(i["url"], i["size"], tmp,
+                                     lambda p: self.later(lambda: self.upd_var.set(f"Скачиваю №{b}… {p}%")),
+                                     key=key)
                 self.later(lambda: self.upd_var.set("Распаковываю…"))
                 src = updater.unpack(z, tmp)
                 self.later(lambda: self.upd_var.set("Перезапускаюсь с новой версией…"))
-                log.info("обновление до сборки %s", build)
+                log.info("обновление до сборки %s", b)
                 updater.install_and_restart(src, BASE_DIR, tmp)
                 time.sleep(0.5)
                 self.quit()
             except Exception as e:
                 log.exception("обновление")
-                msg = f"Не получилось обновить: {e}"
-
-                def f():
-                    self.upd_var.set(msg)
-                    self.upd_btn.config(state="normal")
-                    self.updating = False
-                self.later(f)
+                done(f"Не получилось обновить: {e}")
         threading.Thread(target=go, daemon=True).start()
 
     def save_voice(self):

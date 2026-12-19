@@ -231,6 +231,17 @@ UK = [
     ("поверни як було", "верни как было"), ("сайт", "сайт"), ("хром", "хром"), ("ютуб", "ютуб"),
     ("на", "на"), ("у", "в"), ("з", "из"), ("файл", "файл"),
     ("нотатку", "заметку"), ("нагадування", "напоминание"),
+    ("закрий", "закрой"), ("згорни", "сверни"), ("згорнути", "свернуть"), ("розгорни", "разверни"),
+    ("всі вікна", "все окна"), ("все", "все"), ("вікно", "окно"), ("вкладку", "вкладку"),
+    ("наступна вкладка", "следующая вкладка"), ("попередня вкладка", "предыдущая вкладка"),
+    ("нова вкладка", "новая вкладка"), ("оновити сторінку", "обнови страницу"), ("онови сторінку", "обнови страницу"),
+    ("онови", "обнови"), ("сторінку", "страницу"), ("гортай", "листай"), ("прогорни", "пролистай"),
+    ("вниз", "вниз"), ("вгору", "вверх"), ("догори", "вверх"), ("нижче", "ниже"), ("вище", "выше"),
+    ("перемкнись на", "переключись на"), ("перейди до", "перейди в"), ("ліворуч", "влево"), ("праворуч", "вправо"),
+    ("вліво", "влево"), ("вправо", "вправо"), ("скопіюй", "скопируй"), ("встав", "вставь"), ("виріж", "вырежи"),
+    ("виділи все", "выдели все"), ("скасуй", "отмени"), ("збережи", "сохрани"), ("натисни", "нажми"),
+    ("надрукуй", "напечатай"), ("збільш масштаб", "увеличь масштаб"), ("зменш масштаб", "уменьши масштаб"),
+    ("назад", "назад"), ("вперед", "вперед"), ("повернись назад", "вернись назад"),
 ]
 
 UK_SAY = [
@@ -391,19 +402,24 @@ def plan(text, last_undo=None, lang="ru"):
                     if key == "desktop" else f"Создать папку «{name}» в {FOLDER_NAMES[key]}?",
                     undo=lambda: os.rmdir(path))
 
-    # --- закрыть окно / программу ---
-    if re.fullmatch(r"(закрой|закрыть|сверни)\s+(это|это окно|окно|текущее окно|активное окно)", t):
-        if t.startswith("сверни"):
-            return Plan("open", "Сворачиваю.", lambda: _hotkey(0x5B, 0x28))
-        return Plan("open", "Закрываю окно.", lambda: _hotkey(0x12, 0x73))
+    # --- окна, вкладки, клавиши ---
+    p = control_plan(t)
+    if p:
+        return p
+
+    # --- закрыть окно / программу / папку ---
     m = re.match(r"^(?:закрой|закрыть|заверши|завершить|выключи|выйди из|вийди з|закрий)\s+"
-                 r"(?:программу\s+|приложение\s+|програму\s+|застосунок\s+)?(.+)$", t)
+                 r"(?:программу\s+|приложение\s+|програму\s+|застосунок\s+|папку\s+|окно\s+)?(.+)$", t)
     if m and not re.search(r"компьютер|комп.ютер|звук|свет|музык|фонар|будильник|таймер|напоминан|заказ", t):
         what = m.group(1).strip()
-        proc = find_process(what)
-        if proc:
-            return Plan("open", f"Закрываю {what}.", lambda: close_process(proc))
-        return Plan("open", f"Не вижу запущенной программы «{what}».")
+        if not re.search(r"\bпапк|\bокно", t):
+            proc = find_process(what)
+            if proc:
+                return Plan("open", f"Закрываю {what}.", lambda: close_process(proc))
+        w = find_window(what)
+        if w:
+            return Plan("open", f"Закрываю {what}.", lambda: close_window(w[0]))
+        return Plan("open", f"Не вижу открытого окна или программы «{what}».")
 
     # --- диски и любые папки ---
     m = re.fullmatch(r"(?:открой|покажи|зайди в|зайди на|перейди в)\s+(?:локальный\s+)?диск\s+([a-zа-я])", t)
@@ -698,14 +714,34 @@ def media(cmd):
 
 def volume(cmd, value=None):
     if cmd == "up":
-        _key(0xAF, 5)          # +10%
+        _key(0xAF, int(round(value / 2)) if value else 5)          # одно нажатие = 2%
     elif cmd == "down":
-        _key(0xAE, 5)
+        _key(0xAE, int(round(value / 2)) if value else 5)
     elif cmd in ("mute", "unmute"):
         _key(0xAD)
     elif cmd == "set":
         _key(0xAE, 50)
         _key(0xAF, int(round((value or 0) / 2)))
+
+
+def brightness(cmd, value=None):
+    """Яркость экрана ноутбука (через WMI). На обычных мониторах ПК Windows менять её не умеет."""
+    ps = ("$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction Stop | Select -First 1; "
+          "$cur = [int]$m.CurrentBrightness; ")
+    v = int(value or 20)
+    if cmd == "set":
+        ps += f"$new = {max(0, min(100, v))}; "
+    elif cmd == "up":
+        ps += f"$new = [Math]::Min(100, $cur + {v}); "
+    else:
+        ps += f"$new = [Math]::Max(0, $cur - {v}); "
+    ps += ("Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods | Select -First 1 | "
+           "Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{Timeout=1; Brightness=[byte]$new} | Out-Null; "
+           "Write-Output $new")
+    out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                         capture_output=True, timeout=20, creationflags=0x08000000)
+    if out.returncode != 0 or not out.stdout.strip():
+        raise RuntimeError("яркость этого экрана Windows менять не даёт (обычно так у внешних мониторов)")
 
 
 def power(cmd, delay=30):
@@ -729,6 +765,8 @@ def server_action_plan(a, remote=False):
         return Plan("open", "", lambda: media(a["cmd"]))
     if t == "volume":
         return Plan("open", "", lambda: volume(a["cmd"], a.get("value")))
+    if t == "brightness":
+        return Plan("open", "", lambda: brightness(a.get("cmd", "set"), a.get("value")))
     if t == "open":
         found = find_program(a.get("name", ""))
         if not found:
@@ -752,4 +790,223 @@ def server_action_plan(a, remote=False):
             if remote:   # уже подтвердили голосом на телефоне
                 return Plan("open", "", lambda: power(cmd, 60))
             return Plan("danger", done, lambda: power(cmd, 30), confirm=f"{what}? Несохранённые файлы пропадут.")
+    return None
+
+
+# ------------------------------------------------------------------ окна, вкладки, клавиши
+VK = {"enter": 0x0D, "энтер": 0x0D, "ввод": 0x0D, "пробел": 0x20, "escape": 0x1B, "эскейп": 0x1B, "эскейв": 0x1B,
+      "таб": 0x09, "tab": 0x09, "удалить": 0x2E, "делит": 0x2E, "бэкспейс": 0x08, "стереть": 0x08,
+      "вверх": 0x26, "вниз": 0x28, "влево": 0x25, "вправо": 0x27, "home": 0x24, "end": 0x23,
+      "пейдж даун": 0x22, "пейдж ап": 0x21, "f5": 0x74, "f11": 0x7A, "виндовс": 0x5B, "пуск": 0x5B}
+CTRL, SHIFT, ALT, WIN = 0x11, 0x10, 0x12, 0x5B
+
+
+def _wheel(clicks):
+    import ctypes
+    ctypes.windll.user32.mouse_event(0x0800, 0, 0, int(clicks * 120), 0)
+
+
+def _fg():
+    import ctypes
+    return ctypes.windll.user32.GetForegroundWindow()
+
+
+def _show(h, cmd):
+    import ctypes
+    ctypes.windll.user32.ShowWindow(h, cmd)
+
+
+def _focus(h):
+    import ctypes
+    u = ctypes.windll.user32
+    if u.IsIconic(h):
+        u.ShowWindow(h, 9)
+    u.keybd_event(ALT, 0, 0, 0)          # иначе Windows не даёт фоновой программе переключать окна
+    u.SetForegroundWindow(h)
+    u.keybd_event(ALT, 0, 2, 0)
+
+
+def close_window(h):
+    import ctypes
+    ctypes.windll.user32.PostMessageW(h, 0x0010, 0, 0)    # WM_CLOSE — как крестик
+
+
+def _procs():
+    out = subprocess.run(["tasklist", "/fo", "csv", "/nh"], capture_output=True, timeout=10,
+                         creationflags=0x08000000)
+    res = {}
+    for line in out.stdout.decode("cp866", "replace").splitlines():
+        parts = line.strip().strip('"').split('","')
+        if len(parts) >= 2 and parts[1].isdigit():
+            res[int(parts[1])] = parts[0].lower()
+    return res
+
+
+def list_windows():
+    """[(hwnd, заголовок, программа)] — все видимые окна."""
+    import ctypes
+    from ctypes import wintypes
+    u = ctypes.windll.user32
+    procs = _procs()
+    out = []
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+    def cb(h, _):
+        if u.IsWindowVisible(h):
+            n = u.GetWindowTextLengthW(h)
+            if n:
+                buf = ctypes.create_unicode_buffer(n + 1)
+                u.GetWindowTextW(h, buf, n + 1)
+                pid = wintypes.DWORD()
+                u.GetWindowThreadProcessId(h, ctypes.byref(pid))
+                title = buf.value
+                if title not in ("Program Manager", "Каспер") and not title.startswith("Каспер ·"):
+                    out.append((h, title, procs.get(pid.value, "")))
+        return True
+    u.EnumWindows(cb, 0)
+    return out
+
+
+def find_window(spoken):
+    """«документы» → окно папки «Документы»; «хром» → окно Chrome."""
+    if sys.platform != "win32":
+        return None
+    q = norm(spoken)
+    q = re.sub(r"^(папку|папка|окно|программу|сайт|вкладку)\s+", "", q)
+    if not q:
+        return None
+    alts = {q, translit(q)}
+    proc_target = PROC_ALIASES.get(q)
+    best, best_score = None, 0.0
+    for h, title, proc in list_windows():
+        tl = norm(title)
+        pbase = proc[:-4] if proc.endswith(".exe") else proc
+        score = 0.0
+        for a in alts:
+            if a == tl or tl.startswith(a + " ") or (" " + a) in (" " + tl):
+                score = max(score, 0.9)
+            score = max(score, difflib.SequenceMatcher(None, a, tl[:len(a) + 10]).ratio())
+        if proc_target and pbase == proc_target:
+            score = max(score, 0.95)
+        elif pbase and translit(q).replace(" ", "") == pbase:
+            score = max(score, 0.9)
+        if score > best_score:
+            best, best_score = (h, title), score
+    return best if best_score >= 0.7 else None
+
+
+def _type_text(s):
+    import ctypes
+    from ctypes import wintypes
+
+    class KEYBDINPUT(ctypes.Structure):
+        _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD), ("dwFlags", wintypes.DWORD),
+                    ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_void_p)]
+
+    class _U(ctypes.Union):
+        _fields_ = [("ki", KEYBDINPUT), ("pad", ctypes.c_byte * 32)]
+
+    class INPUT(ctypes.Structure):
+        _anonymous_ = ("u",)
+        _fields_ = [("type", wintypes.DWORD), ("u", _U)]
+
+    for ch in s:
+        for flags in (0x0004, 0x0004 | 0x0002):
+            inp = INPUT(type=1)
+            inp.ki = KEYBDINPUT(0, ord(ch), flags, 0, None)
+            ctypes.windll.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+
+
+def _on_window(what, fn, say):
+    w = find_window(what)
+    if not w:
+        return Plan("open", f"Не вижу открытого окна «{what}».")
+    h = w[0]
+    return Plan("open", say, lambda: fn(h))
+
+
+def control_plan(t):
+    """Управление окнами, вкладками браузера, прокруткой и клавишами. Plan или None."""
+    hk = lambda *k: (lambda: _hotkey(*k))  # noqa: E731
+    simple = [
+        # окна
+        (r"(сверни|свернуть) (все|всё|все окна|всё окна)|покажи рабочий стол", "Сворачиваю всё.", hk(WIN, 0x44)),
+        (r"(сверни|свернуть)( это| это окно| окно| текущее окно)?", "Сворачиваю.", lambda: _show(_fg(), 6)),
+        (r"(разверни|развернуть|расширь|увеличь)( это| это окно| окно| текущее окно)?|"
+         r"(разверни |сделай )?на весь экран", "Разворачиваю.", lambda: _show(_fg(), 3)),
+        (r"(восстанови|уменьши|сделай меньше)( это| это)? окно", "Готово.", lambda: _show(_fg(), 9)),
+        (r"(закрой|закрыть)( это| это окно| окно| текущее окно| активное окно)", "Закрываю окно.", hk(ALT, 0x73)),
+        (r"(окно|перемести окно|прикрепи окно|сдвинь окно) (влево|налево)", "Готово.", hk(WIN, 0x25)),
+        (r"(окно|перемести окно|прикрепи окно|сдвинь окно) (вправо|направо)", "Готово.", hk(WIN, 0x27)),
+        (r"(перемести|перенеси) окно на (другой|второй|соседний) (монитор|экран)", "Переношу.", hk(WIN, SHIFT, 0x27)),
+        (r"(переключи окно|следующее окно|другое окно)", "Переключаю.", hk(ALT, 0x09)),
+        (r"полноэкранный режим|полный экран", "Готово.", hk(0x7A)),
+        # вкладки и страницы
+        (r"(следующая вкладка|вкладка вперед|переключи вкладку|следующую вкладку)", "Готово.", hk(CTRL, 0x09)),
+        (r"(предыдущая вкладка|вкладка назад|предыдущую вкладку)", "Готово.", hk(CTRL, SHIFT, 0x09)),
+        (r"(новая вкладка|открой новую вкладку|новую вкладку)", "Открываю вкладку.", hk(CTRL, 0x54)),
+        (r"(закрой|закрыть) (вкладку|эту вкладку|сайт|этот сайт|страницу)", "Закрываю вкладку.", hk(CTRL, 0x57)),
+        (r"(верни|открой) (закрытую )?вкладку( обратно)?|верни закрытую вкладку", "Возвращаю.", hk(CTRL, SHIFT, 0x54)),
+        (r"(обнови|перезагрузи)( страницу| сайт)?", "Обновляю.", hk(0x74)),
+        (r"(назад|вернись назад|страница назад|на страницу назад)", "Назад.", hk(ALT, 0x25)),
+        (r"(вперед|страница вперед|на страницу вперед)", "Вперёд.", hk(ALT, 0x27)),
+        (r"(прокрути|листай|пролистай|скролль|скролни|мотай|опусти)( страницу)?( вниз)?|ниже", "Готово.", lambda: _wheel(-5)),
+        (r"(прокрути|листай|пролистай|скролль|скролни|мотай|подними)( страницу)? (вверх|наверх)|выше", "Готово.", lambda: _wheel(5)),
+        (r"(в начало|в самый верх|наверх)( страницы)?", "Готово.", hk(CTRL, 0x24)),
+        (r"(в конец|в самый низ|вниз)( страницы)", "Готово.", hk(CTRL, 0x23)),
+        (r"(увеличь|увеличить) (масштаб|шрифт|страницу)|крупнее", "Готово.", hk(CTRL, 0xBB)),
+        (r"(уменьши|уменьшить) (масштаб|шрифт|страницу)|мельче", "Готово.", hk(CTRL, 0xBD)),
+        (r"(обычный|нормальный|сбрось) масштаб", "Готово.", hk(CTRL, 0x30)),
+        # правка
+        (r"скопируй( это)?", "Скопировал.", hk(CTRL, 0x43)),
+        (r"вставь( это)?", "Вставил.", hk(CTRL, 0x56)),
+        (r"вырежи( это)?", "Готово.", hk(CTRL, 0x58)),
+        (r"выдели все|выдели всё", "Выделил.", hk(CTRL, 0x41)),
+        (r"отмени|отмени ввод|отмени набор", "Отменил.", hk(CTRL, 0x5A)),
+        (r"сохрани( файл| это| документ)?", "Сохраняю.", hk(CTRL, 0x53)),
+        (r"(сделай )?(скриншот|снимок экрана)", "Выбери область для снимка.", hk(WIN, SHIFT, 0x53)),
+        (r"найди на странице", "Ищу на странице.", hk(CTRL, 0x46)),
+    ]
+    for rx, say, fn in simple:
+        if re.fullmatch(rx, t):
+            return Plan("open", say, fn)
+    m = re.fullmatch(r"(?:открой|перейди на|переключись на|переключи на)\s+(\d)\s*(?:ю|ую)?\s*вкладку|вкладка\s+(\d)", t)
+    if m:
+        n = int(m.group(1) or m.group(2))
+        if 1 <= n <= 9:
+            return Plan("open", "Готово.", hk(CTRL, 0x30 + n))
+    m = re.fullmatch(r"нажми\s+(?:клавишу\s+|кнопку\s+)?(.+)", t)
+    if m and m.group(1) in VK:
+        return Plan("open", "Готово.", hk(VK[m.group(1)]))
+    m = re.match(r"^(?:напечатай|введи текст|набери текст|набери|введи)\s+(.+)$", t)
+    if m:
+        txt = m.group(1)
+        return Plan("open", "Печатаю.", lambda: _type_text(txt))
+    m = re.match(r"^(?:прокрути|листай|пролистай)\s+(?:вниз|вверх)\s+(?:на\s+)?(\d+)", t)
+    if m:
+        n = int(m.group(1))
+        return Plan("open", "Готово.", lambda: _wheel(-n if "вниз" in t else n))
+    # окно по названию
+    m = re.match(r"^(?:сверни|свернуть)\s+(?:окно\s+|папку\s+|программу\s+)?(.+)$", t)
+    if m:
+        return _on_window(m.group(1), lambda h: _show(h, 6), "Сворачиваю.")
+    m = re.match(r"^(?:разверни|развернуть|расширь|открой на весь экран)\s+(?:окно\s+|папку\s+|программу\s+)?(.+)$", t)
+    if m:
+        return _on_window(m.group(1), lambda h: (_focus(h), _show(h, 3)), "Разворачиваю.")
+    m = re.match(r"^(?:переключись на|переключи на|перейди в|перейди на|покажи окно|покажи|вернись в|вернись к)\s+"
+                 r"(?:окно\s+|папку\s+|программу\s+)?(.+)$", t)
+    if m and not re.search(r"рабочий стол|загрузки|заметки|погод", m.group(1)):
+        w = find_window(m.group(1))
+        if w:
+            h = w[0]
+            return Plan("open", "Переключаю.", lambda: _focus(h))
+    m = re.match(r"^(?:перемести|сдвинь|прикрепи)\s+(?:окно\s+)?(.+?)\s+(влево|налево|вправо|направо|на другой (?:монитор|экран))$", t)
+    if m:
+        key = {"влево": 0x25, "налево": 0x25, "вправо": 0x27, "направо": 0x27}.get(m.group(2))
+        keys = (WIN, key) if key else (WIN, SHIFT, 0x27)
+        return _on_window(m.group(1), lambda h: (_focus(h), _hotkey(*keys)), "Готово.")
+    m = re.match(r"^(?:закрой|закрыть)\s+(?:сайт|вкладку)\s+(.+)$", t)
+    if m:
+        return _on_window(m.group(1), lambda h: (_focus(h), __import__("time").sleep(0.3), _hotkey(CTRL, 0x57)),
+                          "Закрываю вкладку.")
     return None

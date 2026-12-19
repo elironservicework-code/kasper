@@ -4,6 +4,7 @@
 Потом можно сказать «Каспер, сделай тише на домашнем ноутбуке» — команда уйдёт на это устройство,
 а «Каспер, домашний ноутбук, какая погода?» — ответит именно он, остальные промолчат.
 """
+import difflib
 import re
 
 import config as kcfg
@@ -34,30 +35,42 @@ def set_name(dev, name):
     kcfg.save(cfg)
 
 
-def _stem(w):
-    return w if len(w) <= 4 else w[:max(4, len(w) - 2)]
+PREP = ("на", "в", "во", "у", "для", "до", "к")
 
 
-def _body(name):
-    words = normalize(name).split()
-    return r"\s+".join(re.escape(_stem(w)) + r"\w*" for w in words) if words else None
+def _word_match(w, tok):
+    """Слово названия похоже на слово фразы: «рабочий» ~ «рабочем» ~ «робочому», «ноут» ~ «ноуті»."""
+    if w == tok:
+        return True
+    if len(w) <= 3:
+        return tok.startswith(w)
+    if tok[:1] != w[:1] or len(tok) < 3:
+        return False
+    return difflib.SequenceMatcher(None, w[:6], tok[:6]).ratio() >= 0.6
 
 
 def find_target(text, cfg):
-    """Ищет в фразе название устройства. → (устройство, фраза без названия) или (None, фраза)."""
+    """Ищет в фразе название устройства. → (устройство, фраза без названия) или (None, фраза).
+    Название засчитывается в начале фразы или после «на/в/у/для»: «открой хром на рабочем ноуте»."""
     t = normalize(text)
     t = re.sub(r"^(каспер|эй каспер)\s*", "", t)
+    toks = t.split()
     best = None
     for dev, nm in names(cfg).items():
-        body = _body(nm or "")
-        if not body:
+        nw = normalize(nm or "").split()
+        n = len(nw)
+        if not n:
             continue
-        for pat in (r"(?:^|\s)(?:на|в|во|у|для)\s+" + body + r"(?=\s|$)", r"^" + body + r"(?=\s|$)"):
-            m = re.search(pat, t)
-            if m and (best is None or len(m.group(0)) > len(best[1].group(0))):
-                best = (dev, m)
+        for i in range(len(toks) - n + 1):
+            if not all(_word_match(nw[j], toks[i + j]) for j in range(n)):
+                continue
+            start = i - 1 if i > 0 and toks[i - 1] in PREP else i
+            if start != 0 and start == i:
+                continue          # в середине фразы без «на/в» — это, скорее всего, не название
+            if best is None or n > best[3]:
+                best = (dev, start, i + n, n)
     if not best:
         return None, text
-    dev, m = best
-    rest = " ".join((t[:m.start()] + " " + t[m.end():]).split())
+    dev, a, b, _ = best
+    rest = " ".join(toks[:a] + toks[b:])
     return dev, rest

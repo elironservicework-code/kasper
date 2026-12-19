@@ -180,7 +180,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.seen.setdefault(device, [0, 0])[1] = now
             brain = self.server.brain
             try:
-                if target and target != device:
+                if target and target != device and target.startswith("pc"):
+                    # компьютер сам разберёт команду (окна, вкладки, папки) и ответит своим голосом
+                    self.server.inbox.setdefault(target, []).append({"type": "steps", "steps": [ttext]})
+                    res = {"say": f"Передал на «{devices.name_of(target, cfg)}».", "intent": "routed",
+                           "expect_reply": False, "action": None}
+                elif target and target != device:
                     # выполняем от имени названного устройства, ответ говорит то, что услышало
                     before = brain.pending.get(target)
                     res = brain.handle(ttext, target, lang)
@@ -294,6 +299,7 @@ def main():
     srv.recent = {}
     srv.known = {}    # устройство -> когда последний раз выходило на связь
     srv.brain.known = srv.known
+    srv.brain.push = lambda d, a: srv.inbox.setdefault(d, []).append(a)
     srv.inbox = {}    # устройство -> команды для него
     srv.seen = {}     # компьютер -> [когда последний раз спрашивал входящие, когда говорили с ним]
 

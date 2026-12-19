@@ -10,6 +10,7 @@ import services
 import skills
 import crm
 import devices
+import learn
 import lang_uk
 from rutext import normalize, parse_reminder, say_time, say_when, short_speech
 
@@ -57,6 +58,10 @@ class Brain:
     def handle(self, text, device="unknown", lang="ru"):
         cfg = self.get_cfg()
         self.lang = "uk" if lang == "uk" else "ru"
+        # «#step …» — шаг выученной команды: снова в команду его не превращаем (защита от зацикливания)
+        self.no_cmd = text.startswith("#step ")
+        if self.no_cmd:
+            text = text[6:]
         self.raw_text = text
         if self.lang == "uk":
             t = lang_uk.to_ru(normalize(lang_uk.prep(text)))
@@ -73,7 +78,14 @@ class Brain:
             if res:
                 return res
 
-        for fn in (self._names, self._memory, self._small, self._time, self._wake_pc, self._crm, self._device, self._reminders,
+        # выученные команды: «рабочий режим» → несколько шагов
+        if not self.no_cmd:
+            cmd = learn.lookup(cfg, t)
+            if cmd:
+                log.info("learned %r -> %r", t, cmd)
+                return self._run_steps(learn.split(cmd), device, lang, "")
+
+        for fn in (self._names, self._learn, self._memory, self._small, self._time, self._wake_pc, self._crm, self._device, self._reminders,
                    self._notes, self._weather, self._skills, self._open, self._search):
             res = fn(t, text, device, cfg)
             if res:
@@ -370,8 +382,11 @@ class Brain:
             if found:
                 return R(f"Ты просил запомнить: {found}", "memory_recall")
             return R(NO_LLM, "no_llm")
+        extra = self._memory_text()
+        if not self.no_cmd:
+            extra = (extra + "\n\n" if extra else "") + learn.catalog_prompt(device)
         try:
-            answer = self.llm.ask(cfg, list(hist), raw, lang=self.lang, extra=self._memory_text())
+            answer = self.llm.ask(cfg, list(hist), raw, lang=self.lang, extra=extra)
         except services.LLMBusy as e:
             found = self._recall(t)
             if found:
@@ -381,10 +396,58 @@ class Brain:
             if str(e) == "net":
                 return R(BUSY_NET, "llm_busy")
             return R(BUSY, "llm_busy")
+        steps = None if self.no_cmd else learn.parse_answer(answer)
+        if steps:
+            # умный режим понял, какую команду ты имел в виду — выполняем и запоминаем на будущее
+            learn.add(t, " ; ".join(steps))
+            log.info("ИИ понял команду %r -> %r (запомнил)", t, steps)
+            return self._run_steps(steps, device, self.lang, "Понял, запомнил.")
         hist.append(("user", raw))
         hist.append(("model", answer))
         self.history["all"] = (hist, time.time())
         return R(answer, "chat", raw=True)
+
+    # ---------------- обучение командам ----------------
+    def _learn(self, t, raw, device, cfg):
+        p = learn.parse_teach(raw)
+        if p:
+            phrase, cmd = p
+            learn.add(phrase, cmd)
+            steps = learn.split(cmd)
+            return R(f"Выучил. Когда скажешь «{phrase}», сделаю: {', '.join(steps)}.", "learn_add")
+        m = re.match(r"^(?:забудь|удали|сотри|забуть|видали)\s+(?:выученную\s+|вивчену\s+)?команду\s+(.+)$", t)
+        if m:
+            k = learn.forget(m.group(1))
+            return R(f"Забыл команду «{k}»." if k else "Такой выученной команды нет.", "learn_forget")
+        if re.search(r"(какие|список|які)\s+(новые\s+|нові\s+)?команд\w*\s+(ты\s+|ти\s+)?(выучил|знаешь|вивчив|знаєш)|"
+                     r"^(выученные|вивчені)\s+команды?", t):
+            d = learn.learned(cfg)
+            if not d:
+                return R("Пока я не выучил новых команд. Скажи: «Каспер, научись: когда я говорю …, открой …».",
+                         "learn_list")
+            items = [f"«{k}» — {v}" for k, v in list(d.items())[-10:]]
+            return R(short_speech("Выученные команды: " + "; ".join(items) + ".", 700), "learn_list")
+        return None
+
+    def _run_steps(self, steps, device, lang, say):
+        """Выполняет шаги команды. На компьютере — сам компьютер (он умеет окна и вкладки)."""
+        if not steps:
+            return R("Не понял, что сделать.", "steps_empty")
+        if device.startswith("pc"):
+            return R(say, "steps", action={"type": "steps", "steps": steps})
+        says, first = [], None
+        for st in steps:
+            r = self.handle("#step " + st, device, lang)
+            if r.get("say"):
+                says.append(r["say"])
+            a = r.get("action")
+            if a:
+                if first is None:
+                    first = a
+                elif getattr(self, "push", None):
+                    self.push(device, a)
+        out = " ".join(x for x in [say] + says if x)
+        return R(out or "Готово.", "steps", action=first)
 
     # ---------------- названия устройств ----------------
     _OBJ = (r"(?:это|этот|эту|этому|этого|цей|цю|цьому|мой|мій|мою)?\s*"

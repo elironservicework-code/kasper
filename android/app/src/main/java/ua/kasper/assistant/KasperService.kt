@@ -91,6 +91,10 @@ class KasperService : Service() {
                 "Натисни на сповіщення, щоб відкрити %s. Щоб відкривати одразу, дозволь «Поверх інших вікон» у Каспері.",
             "Не получилось включить фонарик." to "Не вдалося увімкнути ліхтарик.",
             "Звоню." to "Дзвоню.",
+            "Разреши менять яркость: открой приложение Каспер и нажми «Разрешить менять яркость»." to
+                "Дозволь змінювати яскравість: відкрий застосунок Каспер і натисни «Дозволити змінювати яскравість».",
+            "Включи управление телефоном: открой приложение Каспер и нажми «Управление приложениями»." to
+                "Увімкни керування телефоном: відкрий застосунок Каспер і натисни «Керування застосунками».",
         )
     }
 
@@ -115,6 +119,11 @@ class KasperService : Service() {
     // распознавание команды через Google
     private var recognizer: SpeechRecognizer? = null
     private var googleToken = Any()
+    /** Идёт разговор: после ответа слушаем дальше без слова пробуждения. */
+    private var inDialog = false
+    /** Режим «не слушай»: ждём только «проснись». 0 — до команды, иначе время пробуждения. */
+    private var sleeping = false
+    private var sleepUntil = 0L
     private var googleFailUntil = 0L
     private var detectedLang: String? = null
 
@@ -319,7 +328,37 @@ class KasperService : Service() {
         mode = Mode.WAKE
         needReset = true
         listening = true
-        setStatus("Жду слово «Каспер»")
+        inDialog = false
+        setStatus(if (sleeping) "Не слушаю (сплю). Скажи «${Phrases.list(prefs.wakeupPhrase, Phrases.DEFAULT_WAKEUP).first()}»"
+                  else "Жду слово «${prefs.wakePhrase}»")
+    }
+
+    /** После ответа: продолжить разговор без слова пробуждения или вернуться к ожиданию. */
+    private fun afterReply(expect: Boolean) {
+        if (expect) { listenCommand(null); return }
+        if (inDialog && prefs.conversation) { dialogNext = true; listenCommand(null); return }
+        startWake()
+    }
+
+    private var dialogNext = false
+
+    private fun goSleep(text: String) {
+        val mins = Phrases.sleepMinutes(text)
+        sleeping = true
+        sleepUntil = if (mins > 0) System.currentTimeMillis() + mins * 60_000L else 0L
+        inDialog = false
+        val wake = Phrases.list(prefs.wakeupPhrase, Phrases.DEFAULT_WAKEUP).first()
+        val msg = (if (mins > 0) "Хорошо, не слушаю $mins мин." else "Хорошо, не слушаю.") + " Скажи «$wake», чтобы вернуть меня."
+        speakNow(msg) { startWake() }
+        if (mins > 0) main.postDelayed({
+            if (sleeping && sleepUntil > 0 && System.currentTimeMillis() >= sleepUntil - 1000) wakeUp()
+        }, mins * 60_000L)
+    }
+
+    private fun wakeUp() {
+        sleeping = false
+        sleepUntil = 0L
+        speakNow(if (lang == "uk") "Я знову слухаю." else "Я снова слушаю.") { startWake() }
     }
 
     /** Слушать команду: через Google (точнее), если он доступен, иначе офлайн. */
@@ -358,12 +397,20 @@ class KasperService : Service() {
             Alarms.dismissRinging(this)
             return
         }
+        if (sleeping) {
+            if (mode != Mode.WAKE) return
+            if (sleepUntil > 0 && System.currentTimeMillis() > sleepUntil) { wakeUp(); return }
+            if (Phrases.list(prefs.wakeupPhrase, Phrases.DEFAULT_WAKEUP).any { Phrases.find(it, text) != null }) wakeUp()
+            return
+        }
         when (mode) {
             Mode.WAKE -> {
-                val m = WAKE_RE.find(text) ?: return
-                val rest = text.substring(m.range.last + 1).trim()
-                val idx = words.indexOfFirst { WAKE_RE.matches(it.optString("word")) }
-                val restConf = avgConf(if (idx >= 0) words.drop(idx + 1) else emptyList())
+                val hit = Phrases.find(prefs.wakePhrase, text) ?: return
+                val tw = Phrases.words(text)
+                val rest = tw.drop(hit.last + 1).joinToString(" ").trim()
+                val idx = hit.last
+                val restConf = avgConf(if (idx >= 0 && idx < words.size) words.drop(idx + 1) else emptyList())
+                inDialog = true
                 if (rest.length >= 2 && prefs.lang == "ru" && restConf >= 0.85) {
                     process(rest, "ru")          // сказали всё сразу и чётко — не переспрашиваем
                 } else if (rest.length >= 2) {
@@ -478,7 +525,10 @@ class KasperService : Service() {
         startCommand("Слушаю")
     }
 
-    private fun notHeard() = speakNow(tr("Не расслышал.")) { startWake() }
+    private fun notHeard() {
+        if (dialogNext) { dialogNext = false; startWake(); return }   // разговор закончился тишиной
+        speakNow(tr("Не расслышал.")) { startWake() }
+    }
 
     /** Язык фразы: по буквам, иначе — тот, что вернул распознаватель, иначе — обычный. */
     private fun guessLang(text: String, fallback: String): String {
@@ -496,6 +546,20 @@ class KasperService : Service() {
 
     // ------------------------------------------------------------ обработка
     private fun process(text: String, l: String) {
+        dialogNext = false
+        val low = Phrases.words(text).joinToString(" ")
+        if (Phrases.words(text).size <= 7 &&
+            Phrases.list(prefs.sleepPhrase, Phrases.DEFAULT_SLEEP).any { Phrases.find(it, text) != null }) {
+            lang = l
+            goSleep(text)
+            return
+        }
+        if (Phrases.STOP_DIALOG.containsMatchIn(low)) {
+            lang = l
+            inDialog = false
+            speakNow(tr("Хорошо.")) { startWake() }
+            return
+        }
         listening = false
         mode = Mode.BUSY
         lang = l
@@ -523,10 +587,10 @@ class KasperService : Service() {
             }
             main.post {
                 if (!running) return@post
-                if (silent) { startWake(); return@post }
+                if (silent) { inDialog = false; startWake(); return@post }
                 val spoken = if (l == "uk") UK_LOCAL[say] ?: say else say
                 if (spoken.isNotBlank()) replyListener?.invoke(text, spoken)
-                val after: () -> Unit = { if (expect) listenCommand(null) else startWake() }
+                val after: () -> Unit = { afterReply(expect) }
                 val a = action
                 if (a != null) runAction(a, spoken, sayLang, after)
                 else speakNow(spoken, sayLang, after)
@@ -568,6 +632,21 @@ class KasperService : Service() {
                 prefs.lang = v
                 lang = v
                 speakNow(say, v, after)
+            }
+            "brightness" -> {
+                val ok = PhoneActions.brightness(this, a.optString("cmd", "set"), a.optInt("value", 20))
+                speakNow(if (ok) say else tr("Разреши менять яркость: открой приложение Каспер и нажми «Разрешить менять яркость»."), sayLang, after)
+            }
+            "a11y" -> {
+                val svc = KasperA11y.instance
+                if (svc == null) {
+                    speakNow(tr("Включи управление телефоном: открой приложение Каспер и нажми «Управление приложениями»."), sayLang, after)
+                } else {
+                    val cmd = a.optString("cmd")
+                    if (cmd == "home" || cmd == "back" || cmd == "recents" || cmd == "lock") {
+                        speakNow(say, sayLang) { svc.run(cmd); after() }
+                    } else { svc.run(cmd); speakNow(say, sayLang, after) }
+                }
             }
             "open" -> {
                 val name = a.optString("name")
@@ -651,6 +730,8 @@ class KasperService : Service() {
                     val app = try { PhoneActions.findApp(this, a.optString("name")) } catch (e: Exception) { null }
                     if (app != null) main.post { PhoneActions.openApp(this, app) }
                 }
+                "a11y" -> KasperA11y.instance?.run(a.optString("cmd"))
+                "brightness" -> PhoneActions.brightness(this, a.optString("cmd", "set"), a.optInt("value", 20))
             }
         } catch (e: Exception) {
             Log.w(TAG, "remote action", e)

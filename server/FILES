@@ -5,5 +5,6 @@ lang_uk.py
 skills.py
 crm.py
 devices.py
+learn.py
 page.html
 update.sh

@@ -7,51 +7,52 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
-import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 
 /** Обновление приложения прямо из Каспера: последняя сборка берётся с GitHub. */
 object Updater {
-    private const val API = "https://api.github.com/repos/elironservicework-code/kasper/releases/tags/android-latest"
+    private const val PAGE = "https://github.com/elironservicework-code/kasper/releases/tag/android-latest"
     private const val APK = "https://github.com/elironservicework-code/kasper/releases/download/android-latest/kasper.apk"
 
-    data class Info(val build: Int, val size: Long)
+    /** server = файл берётся с сервера Каспера; ready = сервер уже скачал его себе. */
+    data class Info(val build: Int, val size: Long, val server: Boolean, val ready: Boolean, val progress: Int)
 
     fun current(ctx: Context): Int {
         val pi = ctx.packageManager.getPackageInfo(ctx.packageName, 0)
         return if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode.toInt() else @Suppress("DEPRECATION") pi.versionCode
     }
 
-    /** Номер последней сборки на GitHub. */
-    fun latest(): Info {
-        val c = URL(API).openConnection() as HttpURLConnection
+    /** Номер последней сборки: сначала спрашиваем сервер Каспера, если он недоступен — GitHub. */
+    fun latest(ctx: Context): Info {
+        val api = Api.fromPrefs(ctx)
+        if (api != null) try {
+            val j = api.appInfo("android")
+            val b = j.optInt("build")
+            if (b > 0) return Info(b, j.optLong("size"), true, j.optInt("ready_build") >= b, j.optInt("progress"))
+        } catch (e: Exception) {}
+        return Info(githubBuild(), 0, false, true, 0)
+    }
+
+    private fun githubBuild(): Int {
+        val c = open(URL(PAGE), 0)
         try {
-            c.connectTimeout = 15000
-            c.readTimeout = 20000
-            c.setRequestProperty("Accept", "application/vnd.github+json")
-            c.setRequestProperty("User-Agent", "Kasper")
-            val j = JSONObject(c.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() })
-            val n = Regex("Сборка №(\\d+)").find(j.optString("body"))?.groupValues?.get(1)?.toIntOrNull() ?: 0
-            var size = 0L
-            val a = j.optJSONArray("assets")
-            if (a != null) for (i in 0 until a.length()) {
-                val o = a.getJSONObject(i)
-                if (o.optString("name") == "kasper.apk") size = o.optLong("size")
-            }
-            return Info(n, size)
+            val html = c.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            return Regex("Сборка №(\\d+)").find(html)?.groupValues?.get(1)?.toIntOrNull() ?: 0
         } finally {
             c.disconnect()
         }
     }
 
-    fun download(ctx: Context, size: Long, progress: (Int) -> Unit): File {
+    fun download(ctx: Context, info: Info, progress: (Int) -> Unit): File {
+        val size = info.size
         val dir = File(ctx.cacheDir, "update").apply { mkdirs() }
         dir.listFiles()?.forEach { it.delete() }
         val part = File(dir, "kasper.apk.part")
         val f = File(dir, "kasper.apk")
-        val c = open(URL(APK), 0)
+        val src = if (info.server) Api.fromPrefs(ctx)?.appUrl("kasper.apk") ?: APK else APK
+        val c = open(URL(src), 0)
         try {
             val total = if (size > 0) size else c.contentLengthLong
             var done = 0L

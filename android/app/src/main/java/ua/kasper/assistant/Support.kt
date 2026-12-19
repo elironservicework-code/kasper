@@ -166,6 +166,9 @@ class Api(private val base: String, private val key: String) {
 
     fun health(): JSONObject = request("GET", "/api/health", null)
 
+    /** Обновить сервер с GitHub (он сам перезапустится). */
+    fun updateServer(): JSONObject = request("POST", "/api/update", JSONObject())
+
     /** Команды для этого телефона, отданные с другого устройства («…на рабочем телефоне»). */
     fun inbox(device: String): JSONArray =
         request("GET", "/api/inbox?device=" + URLEncoder.encode(device, "UTF-8"), null)

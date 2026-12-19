@@ -57,6 +57,7 @@ def _preload_vosk_runtime():
 
 _preload_vosk_runtime()
 import actions  # noqa: E402
+import updater  # noqa: E402
 
 WAKE_RE = re.compile(r"касп[еэи]р\S*")
 NAME_HINT_RE = re.compile(r"(назов|назв|переимену|перейменуй|назнач|(дай|задай|поставь|установи|смени|измени|поменяй|сделай) "
@@ -841,8 +842,12 @@ class UI:
         import tkinter as tk
         self.tk = tk
         self.root = tk.Tk()
-        self.root.title("Каспер")
-        self.root.geometry("460x560")
+        self.root.title(f"Каспер · сборка №{updater.BUILD}")
+        self.root.geometry("460x640")
+        # ошибки в кнопках не должны пропадать молча — пишем их в журнал
+        self.root.report_callback_exception = lambda *a: log.error("ошибка в окне", exc_info=a)
+        self.new_build = None
+        self.updating = False
         self.root.protocol("WM_DELETE_WINDOW", self.hide)
         self.calls = queue.Queue()
         self.icon = None
@@ -904,6 +909,14 @@ class UI:
         self.auto_var = tk.BooleanVar(value=True)
         tk.Checkbutton(f, text="Запускать вместе с Windows", variable=self.auto_var,
                        command=self.toggle_autostart).pack(anchor="w", pady=(8, 0))
+
+        row3 = tk.Frame(f)
+        row3.pack(fill="x", pady=(10, 0))
+        self.upd_btn = tk.Button(row3, text="Проверить обновления", command=self.update_click)
+        self.upd_btn.pack(side="left")
+        self.upd_var = tk.StringVar(value=f"Версия: сборка №{updater.BUILD}")
+        tk.Label(row3, textvariable=self.upd_var, font=("Segoe UI", 9), fg="#555", wraplength=260,
+                 justify="left").pack(side="left", padx=(8, 0))
 
     # --- вызовы из других потоков
     def _pump(self):
@@ -985,6 +998,7 @@ class UI:
     def open_voice(self):
         if not self.k:
             return
+        tk = self.tk
         w = tk.Toplevel(self.root)
         w.title("Каспер · голос и разговор")
         w.geometry("460x420")
@@ -1005,6 +1019,69 @@ class UI:
         tk.Label(g, text="«Не слушай 10 минут» — замолчит на 10 минут. «Не слушай» — до слова «проснись».",
                  font=("Segoe UI", 9), wraplength=420, justify="left", fg="#555").pack(anchor="w", pady=(6, 0))
         tk.Button(g, text="Сохранить", command=lambda: (self.save_voice(), w.destroy())).pack(anchor="w", pady=(10, 0))
+        w.transient(self.root)
+        w.lift()
+        w.focus_force()
+
+    # --- обновление программы
+    def check_update(self, silent=False):
+        def go():
+            try:
+                build, url, size = updater.latest()
+            except Exception as e:
+                log.warning("проверка обновления: %s", e)
+                if not silent:
+                    self.later(lambda: self.upd_var.set("Не удалось проверить: нет связи с GitHub."))
+                return
+            if build > updater.BUILD:
+                self.new_build = (build, url, size)
+                mb = size // (1024 * 1024)
+
+                def f():
+                    self.upd_var.set(f"Есть новая версия №{build} ({mb} МБ). У тебя №{updater.BUILD}.")
+                    self.upd_btn.config(text=f"Обновить до №{build}")
+                self.later(f)
+            elif not silent:
+                self.later(lambda: self.upd_var.set(f"У тебя последняя версия ✅ (сборка №{updater.BUILD})"))
+        threading.Thread(target=go, daemon=True).start()
+
+    def update_click(self):
+        if self.updating:
+            return
+        if not self.new_build:
+            self.upd_var.set("Проверяю…")
+            self.check_update()
+            return
+        if not getattr(sys, "frozen", False):
+            self.upd_var.set("Обновление работает только в собранной программе (Kasper.exe).")
+            return
+        build, url, size = self.new_build
+        self.updating = True
+        self.upd_btn.config(state="disabled")
+        tmp = os.path.join(DATA_DIR, "update")
+
+        def go():
+            try:
+                self.later(lambda: self.upd_var.set("Скачиваю… 0%"))
+                z = updater.download(url, size, tmp,
+                                     lambda p: self.later(lambda: self.upd_var.set(f"Скачиваю… {p}%")))
+                self.later(lambda: self.upd_var.set("Распаковываю…"))
+                src = updater.unpack(z, tmp)
+                self.later(lambda: self.upd_var.set("Перезапускаюсь с новой версией…"))
+                log.info("обновление до сборки %s", build)
+                updater.install_and_restart(src, BASE_DIR, tmp)
+                time.sleep(0.5)
+                self.quit()
+            except Exception as e:
+                log.exception("обновление")
+                msg = f"Не получилось обновить: {e}"
+
+                def f():
+                    self.upd_var.set(msg)
+                    self.upd_btn.config(state="normal")
+                    self.updating = False
+                self.later(f)
+        threading.Thread(target=go, daemon=True).start()
 
     def save_voice(self):
         if not self.k:
@@ -1113,6 +1190,8 @@ class UI:
                 pystray.MenuItem("Открыть Каспера", lambda i, it: self.show_window(), default=True),
                 pystray.MenuItem("Говорить", lambda i, it: self.talk_now()),
                 pystray.MenuItem("Микрофон выключен", toggle_mute, checked=lambda it: self.k.muted),
+                pystray.MenuItem("Проверить обновления",
+                                 lambda i, it: (self.show_window(), self.later(self.update_click))),
                 pystray.MenuItem("Выход", lambda i, it: self.quit()),
             )
             self.icon = pystray.Icon("kasper", img, "Каспер", menu)
@@ -1194,6 +1273,7 @@ def main():
     ui.k = k
     ui.root.after(3000, ui.show_name)
     ui.root.after(500, ui.load_voice)
+    ui.root.after(15000, lambda: ui.check_update(silent=True))
     ui.auto_var.set(k.cfg.get("autostart", True))
     if k.cfg.get("base"):
         ui.addr.insert(0, k.cfg["base"].replace("http://", "").replace(":8765", ""))
@@ -1211,6 +1291,7 @@ def main():
     threading.Thread(target=k.inbox_loop, daemon=True).start()
     ui.root.mainloop()
     k.running = False
+    os._exit(0)
 
 
 if __name__ == "__main__":

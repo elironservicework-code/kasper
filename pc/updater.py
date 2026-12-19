@@ -14,7 +14,6 @@ import urllib.request
 import zipfile
 
 REPO = "elironservicework-code/kasper"
-API = f"https://api.github.com/repos/{REPO}/releases/tags/pc-latest"
 ASSET = "Kasper-PC.zip"
 
 try:
@@ -23,27 +22,44 @@ except Exception:
     BUILD = 0
 
 
-def latest():
-    """(номер сборки, ссылка на архив, размер в байтах)."""
-    req = urllib.request.Request(API, headers={"Accept": "application/vnd.github+json", "User-Agent": "Kasper"})
-    with urllib.request.urlopen(req, timeout=20) as r:
-        j = json.loads(r.read().decode("utf-8"))
-    m = re.search(r"Сборка №(\d+)", j.get("body") or "")
-    build = int(m.group(1)) if m else 0
-    for a in j.get("assets", []):
-        if a.get("name") == ASSET:
-            return build, a["browser_download_url"], int(a.get("size") or 0)
-    raise RuntimeError("в релизе нет файла " + ASSET)
+PAGE = f"https://github.com/{REPO}/releases/tag/pc-latest"
+GH_FILE = f"https://github.com/{REPO}/releases/download/pc-latest/{ASSET}"
 
 
-def download(url, size, folder, progress=None):
+def _get(url, timeout=20, key=None):
+    h = {"User-Agent": "Kasper"}
+    if key:
+        h["X-Kasper-Key"] = key
+    return urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=timeout)
+
+
+def latest(base=None, key=None):
+    """Последняя сборка: сначала спрашиваем сервер Каспера (он сам берёт её с GitHub), потом GitHub.
+    Возвращает словарь: build, url, size, ready (файл готов), progress, server."""
+    if base:
+        try:
+            with _get(base.rstrip("/") + "/api/app/info?kind=pc", 40, key) as r:
+                j = json.loads(r.read().decode("utf-8"))
+            if j.get("build"):
+                return {"build": int(j["build"]), "url": base.rstrip("/") + "/app/" + ASSET,
+                        "size": int(j.get("size") or 0), "ready": int(j.get("ready_build") or 0) >= int(j["build"]),
+                        "progress": int(j.get("progress") or 0), "server": True}
+        except Exception:
+            pass
+    with _get(PAGE) as r:
+        html = r.read().decode("utf-8", "replace")
+    m = re.search(r"Сборка №(\d+)", html)
+    return {"build": int(m.group(1)) if m else 0, "url": GH_FILE, "size": 0, "ready": True,
+            "progress": 0, "server": False}
+
+
+def download(url, size, folder, progress=None, key=None):
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, ASSET)
     part = path + ".part"
-    req = urllib.request.Request(url, headers={"User-Agent": "Kasper"})
     done = 0
     last = -1
-    with urllib.request.urlopen(req, timeout=60) as r, open(part, "wb") as f:
+    with _get(url, 60, key) as r, open(part, "wb") as f:
         total = size or int(r.headers.get("Content-Length") or 0)
         while True:
             chunk = r.read(1 << 20)

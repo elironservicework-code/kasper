@@ -59,6 +59,78 @@ class Prefs(ctx: Context) {
     var google: Boolean
         get() = sp.getBoolean("google", true)
         set(v) = sp.edit().putBoolean("google", v).apply()
+    /** Слово пробуждения этого телефона: «Каспер», «Каспер 2», «Телефон»… */
+    var wakePhrase: String
+        get() = sp.getString("wake_phrase", "Каспер")?.ifBlank { "Каспер" } ?: "Каспер"
+        set(v) = sp.edit().putString("wake_phrase", v.trim()).apply()
+    var sleepPhrase: String
+        get() = sp.getString("sleep_phrase", "не слушай") ?: "не слушай"
+        set(v) = sp.edit().putString("sleep_phrase", v.trim()).apply()
+    var wakeupPhrase: String
+        get() = sp.getString("wakeup_phrase", "проснись") ?: "проснись"
+        set(v) = sp.edit().putString("wakeup_phrase", v.trim()).apply()
+    /** Продолжать разговор без слова пробуждения. */
+    var conversation: Boolean
+        get() = sp.getBoolean("conversation", true)
+        set(v) = sp.edit().putBoolean("conversation", v).apply()
+}
+
+/** Поиск фраз в распознанном тексте с поправкой на окончания: «Каспер 2», «проснись», «не слушай». */
+object Phrases {
+    private val NUM = mapOf("0" to "ноль", "1" to "один", "2" to "два", "3" to "три", "4" to "четыре", "5" to "пять",
+        "6" to "шесть", "7" to "семь", "8" to "восемь", "9" to "девять", "10" to "десять")
+    private val KASPER = Regex("^(касп[еэиі]р|kasper|casper|гаспер)")
+    val DEFAULT_SLEEP = listOf("не слушай", "не слушай меня", "спи", "режим сна", "отдохни", "не слухай")
+    val DEFAULT_WAKEUP = listOf("проснись", "просыпайся", "прокинься", "слушай меня")
+    val STOP_DIALOG = Regex("^(замолчи|помолчи|хватит|конец разговора|отбой|все спасибо|спасибо все|можешь идти|свободен|замовкни|досить|дякую все)\\b")
+
+    fun words(s: String): List<String> =
+        s.lowercase().replace('ё', 'е').replace(Regex("[^\\p{L}\\p{N}\\s]"), " ")
+            .split(Regex("\\s+")).filter { it.isNotBlank() }.map { NUM[it] ?: it }
+
+    private fun similar(a: String, b: String): Double {
+        val d = Array(a.length + 1) { IntArray(b.length + 1) }
+        for (i in 0..a.length) d[i][0] = i
+        for (j in 0..b.length) d[0][j] = j
+        for (i in 1..a.length) for (j in 1..b.length)
+            d[i][j] = minOf(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + if (a[i - 1] == b[j - 1]) 0 else 1)
+        val m = maxOf(a.length, b.length)
+        return if (m == 0) 1.0 else 1.0 - d[a.length][b.length].toDouble() / m
+    }
+
+    private fun match(w: String, tok: String): Boolean {
+        if (w == tok) return true
+        if (KASPER.containsMatchIn(w)) return KASPER.containsMatchIn(tok)
+        if (w.length <= 3 || tok.length < 3 || tok[0] != w[0]) return false
+        return similar(w.take(6), tok.take(6)) >= 0.66
+    }
+
+    /** Индексы слов [начало, конец) фразы в тексте или null. */
+    fun find(phrase: String, text: String): IntRange? {
+        val p = words(phrase)
+        val t = words(text)
+        if (p.isEmpty()) return null
+        for (i in 0..(t.size - p.size)) {
+            if (p.indices.all { match(p[it], t[i + it]) }) return i until i + p.size
+        }
+        return null
+    }
+
+    fun list(custom: String, defaults: List<String>) =
+        custom.split(",").map { it.trim() }.filter { it.isNotEmpty() } + defaults
+
+    fun sleepMinutes(text: String): Int {
+        val t = words(text).joinToString(" ")
+        if (Regex("полчаса|пів години").containsMatchIn(t)) return 30
+        val m = Regex("(\\d+|один|два|три|четыре|пять|десять)\\s*(минут|мин|хвилин|час|годин)").find(t)
+        if (m != null) {
+            val n = mapOf("один" to 1, "два" to 2, "три" to 3, "четыре" to 4, "пять" to 5, "десять" to 10)[m.groupValues[1]]
+                ?: m.groupValues[1].toIntOrNull() ?: 0
+            return if (m.groupValues[2].startsWith("час") || m.groupValues[2].startsWith("годин")) n * 60 else n
+        }
+        if (Regex("\\bчас\\b|годину").containsMatchIn(t)) return 60
+        return 0
+    }
 }
 
 /** Связь с мозгом Каспера на телефоне-сервере. */

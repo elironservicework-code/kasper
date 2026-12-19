@@ -39,7 +39,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var nameView: TextView
     private lateinit var updBtn: Button
     private lateinit var updView: TextView
-    private var newBuild: Updater.Info? = null
     @Volatile private var updating = false
     private var lastCheck = 0L
     private val io = Executors.newSingleThreadExecutor()
@@ -215,47 +214,52 @@ class MainActivity : AppCompatActivity() {
         lastCheck = System.currentTimeMillis()
         Thread {
             try {
-                val info = Updater.latest()
+                val info = Updater.latest(this)
                 val cur = Updater.current(this)
                 runOnUiThread {
                     if (info.build > cur) {
-                        newBuild = info
-                        updView.text = "Есть новая версия №${info.build} (${info.size / 1048576} МБ). У тебя №$cur."
+                        updView.text = "Есть новая версия №${info.build}. У тебя №$cur."
                         updBtn.text = "Обновить до №${info.build}"
                     } else if (!silent) updView.text = "У тебя последняя версия ✅ (сборка №$cur)"
                 }
             } catch (e: Exception) {
-                if (!silent) runOnUiThread { updView.text = "Не удалось проверить: нет связи с GitHub." }
+                if (!silent) runOnUiThread { updView.text = "Не удалось проверить: ${e.message ?: "нет связи"}" }
             }
         }.start()
     }
 
     private fun updateClick() {
         if (updating) return
-        val info = newBuild
-        if (info == null) { updView.text = "Проверяю…"; checkUpdate(false); return }
-        if (!Updater.canInstall(this)) {
-            toast("Разреши Касперу «Установку приложений», вернись назад и нажми «Обновить» ещё раз.")
-            Updater.askInstallPermission(this)
-            return
-        }
         updating = true
         updBtn.isEnabled = false
+        updView.text = "Проверяю…"
         Thread {
-            try {
-                val f = Updater.download(this, info.size) { p -> runOnUiThread { updView.text = "Скачиваю… $p%" } }
-                runOnUiThread {
-                    updView.text = "Скачано ✅ Нажми «Обновить» в окне установки."
-                    updBtn.isEnabled = true
-                    updating = false
-                    Updater.install(this, f)
+            val msg = try {
+                val info = Updater.latest(this)
+                val cur = Updater.current(this)
+                if (info.build <= cur) "У тебя последняя версия ✅ (сборка №$cur)"
+                else if (info.server && !info.ready)
+                    "Есть версия №${info.build}. Сервер скачивает её себе: ${info.progress}%. Нажми ещё раз через минуту."
+                else if (!Updater.canInstall(this)) {
+                    runOnUiThread {
+                        toast("Разреши Касперу «Установку приложений», вернись назад и нажми «Обновить» ещё раз.")
+                        Updater.askInstallPermission(this)
+                    }
+                    "Разреши установку и нажми ещё раз."
+                } else {
+                    val f = Updater.download(this, info) { p ->
+                        runOnUiThread { updView.text = "Скачиваю №${info.build}… $p%" }
+                    }
+                    runOnUiThread { Updater.install(this, f) }
+                    "Скачано ✅ Нажми «Обновить» в окне установки."
                 }
             } catch (e: Exception) {
-                runOnUiThread {
-                    updView.text = "Не получилось скачать: ${e.message}"
-                    updBtn.isEnabled = true
-                    updating = false
-                }
+                "Не получилось: ${e.message ?: "нет связи"}"
+            }
+            runOnUiThread {
+                updView.text = msg
+                updBtn.isEnabled = true
+                updating = false
             }
         }.start()
     }

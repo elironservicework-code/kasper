@@ -50,8 +50,17 @@ object PhoneActions {
         val s = AudioManager.STREAM_MUSIC
         val flags = AudioManager.FLAG_SHOW_UI
         when (cmd) {
-            "up" -> repeat(2) { am.adjustStreamVolume(s, AudioManager.ADJUST_RAISE, flags) }
-            "down" -> repeat(2) { am.adjustStreamVolume(s, AudioManager.ADJUST_LOWER, flags) }
+            "up", "down" -> {
+                if (value > 0) {
+                    // «громче на 20 процентов»
+                    val max = am.getStreamMaxVolume(s)
+                    val cur = am.getStreamVolume(s) * 100 / max
+                    val target = (if (cmd == "up") cur + value else cur - value).coerceIn(0, 100)
+                    am.setStreamVolume(s, (max * target + 50) / 100, flags)
+                } else repeat(2) {
+                    am.adjustStreamVolume(s, if (cmd == "up") AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER, flags)
+                }
+            }
             "mute" -> am.adjustStreamVolume(s, AudioManager.ADJUST_MUTE, flags)
             "unmute" -> am.adjustStreamVolume(s, AudioManager.ADJUST_UNMUTE, flags)
             "set" -> {
@@ -60,6 +69,30 @@ object PhoneActions {
                 am.setStreamVolume(s, (max * value.coerceIn(0, 100) + 50) / 100, flags)
             }
         }
+    }
+
+    // ------------------------------------------------------------ яркость
+    fun canBrightness(ctx: Context) = Build.VERSION.SDK_INT < 23 || Settings.System.canWrite(ctx)
+
+    /** Яркость экрана в процентах. false — нет разрешения «Изменение системных настроек». */
+    fun brightness(ctx: Context, cmd: String, value: Int): Boolean {
+        if (!canBrightness(ctx)) return false
+        val cr = ctx.contentResolver
+        val resId = android.content.res.Resources.getSystem()
+            .getIdentifier("config_screenBrightnessSettingMaximum", "integer", "android")
+        val max = (if (resId != 0) try { android.content.res.Resources.getSystem().getInteger(resId) } catch (e: Exception) { 255 } else 255)
+            .let { if (it < 50) 255 else it }
+        return try {
+            Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
+            val cur = Settings.System.getInt(cr, Settings.System.SCREEN_BRIGHTNESS, max / 2) * 100 / max
+            val target = when (cmd) {
+                "up" -> cur + value
+                "down" -> cur - value
+                else -> value
+            }.coerceIn(1, 100)
+            Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS, (max * target / 100).coerceAtLeast(1))
+            true
+        } catch (e: Exception) { false }
     }
 
     // ------------------------------------------------------------ фонарик
@@ -151,7 +184,7 @@ object PhoneActions {
     fun openApp(ctx: Context, app: App): Boolean {
         val launch = ctx.packageManager.getLaunchIntentForPackage(app.pkg) ?: return false
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        if (Build.VERSION.SDK_INT < 23 || Settings.canDrawOverlays(ctx)) {
+        if (Build.VERSION.SDK_INT < 23 || Settings.canDrawOverlays(ctx) || KasperA11y.instance != null) {
             try { ctx.startActivity(launch); return true } catch (e: Exception) {}
         }
         val pi = PendingIntent.getActivity(ctx, app.pkg.hashCode(), launch,

@@ -37,6 +37,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var textInput: EditText
     private lateinit var nameInput: EditText
     private lateinit var nameView: TextView
+    private lateinit var updBtn: Button
+    private lateinit var updView: TextView
+    private var newBuild: Updater.Info? = null
+    @Volatile private var updating = false
+    private var lastCheck = 0L
     private val io = Executors.newSingleThreadExecutor()
 
     private val scan = registerForActivityResult(ScanContract()) { r ->
@@ -65,6 +70,7 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         KasperService.statusListener = { s -> runOnUiThread { statusView.text = s; refresh() } }
         KasperService.replyListener = { q, a -> runOnUiThread { dialogView.text = "Ты: $q\nКаспер: $a" } }
+        if (System.currentTimeMillis() - lastCheck > 3_600_000L) checkUpdate(true)
         refresh()
     }
 
@@ -97,6 +103,14 @@ class MainActivity : AppCompatActivity() {
         button("Говорить сейчас (без слова «Каспер»)") { listenNow() }
         dialogView = TextView(this).apply { textSize = 15f; setPadding(0, dp(8), 0, 0) }
         col.addView(dialogView)
+
+        updView = TextView(this).apply {
+            textSize = 14f; alpha = 0.8f; setPadding(0, dp(10), 0, 0)
+            text = "Версия: сборка №${Updater.current(this@MainActivity)}"
+        }
+        col.addView(updView)
+        updBtn = button("Проверить обновления") { updateClick() }
+        button("Обновить сервер") { updateServer() }
 
         header("1. Связь с сервером")
         serverView = note("")
@@ -195,6 +209,79 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+
+    // ------------------------------------------------------------ обновления
+    private fun checkUpdate(silent: Boolean) {
+        lastCheck = System.currentTimeMillis()
+        Thread {
+            try {
+                val info = Updater.latest()
+                val cur = Updater.current(this)
+                runOnUiThread {
+                    if (info.build > cur) {
+                        newBuild = info
+                        updView.text = "Есть новая версия №${info.build} (${info.size / 1048576} МБ). У тебя №$cur."
+                        updBtn.text = "Обновить до №${info.build}"
+                    } else if (!silent) updView.text = "У тебя последняя версия ✅ (сборка №$cur)"
+                }
+            } catch (e: Exception) {
+                if (!silent) runOnUiThread { updView.text = "Не удалось проверить: нет связи с GitHub." }
+            }
+        }.start()
+    }
+
+    private fun updateClick() {
+        if (updating) return
+        val info = newBuild
+        if (info == null) { updView.text = "Проверяю…"; checkUpdate(false); return }
+        if (!Updater.canInstall(this)) {
+            toast("Разреши Касперу «Установку приложений», вернись назад и нажми «Обновить» ещё раз.")
+            Updater.askInstallPermission(this)
+            return
+        }
+        updating = true
+        updBtn.isEnabled = false
+        Thread {
+            try {
+                val f = Updater.download(this, info.size) { p -> runOnUiThread { updView.text = "Скачиваю… $p%" } }
+                runOnUiThread {
+                    updView.text = "Скачано ✅ Нажми «Обновить» в окне установки."
+                    updBtn.isEnabled = true
+                    updating = false
+                    Updater.install(this, f)
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    updView.text = "Не получилось скачать: ${e.message}"
+                    updBtn.isEnabled = true
+                    updating = false
+                }
+            }
+        }.start()
+    }
+
+    private fun updateServer() {
+        val api = Api.fromPrefs(this) ?: run { toast("Сначала отсканируй QR-код."); return }
+        updView.text = "Обновляю сервер… (до минуты)"
+        Thread {
+            val msg = try {
+                val r = api.updateServer()
+                if (!r.optBoolean("ok")) "Сервер не обновился: ${r.optString("error")}"
+                else {
+                    var v = ""
+                    for (i in 0 until 20) {
+                        Thread.sleep(4000)
+                        if (i < 2) continue
+                        v = try { api.health().optString("version") } catch (e: Exception) { "" }
+                        if (v.isNotEmpty()) break
+                    }
+                    if (v.isNotEmpty()) "Сервер обновлён ✅ Версия $v"
+                    else "Сервер не вернулся. Открой Termux и напиши: kasper restart"
+                }
+            } catch (e: Exception) { "Нет связи с сервером." }
+            runOnUiThread { updView.text = msg }
+        }.start()
+    }
 
     // ------------------------------------------------------------ действия
     private fun toggle() {

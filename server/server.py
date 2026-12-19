@@ -26,12 +26,13 @@ import config as kcfg            # noqa: E402
 from rutext import normalize     # noqa: E402
 import lang_uk                   # noqa: E402
 import devices                   # noqa: E402
+import appupd                    # noqa: E402
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 ALLOWED_NETS = [ipaddress.ip_network(n) for n in (
     "127.0.0.0/8", "::1/128", "100.64.0.0/10", "fd7a:115c:a1e0::/48")]
 MAX_BODY = 16 * 1024
-NO_KEY_GET = ("/", "/index.html", "/api/pair/poll")
+NO_KEY_GET = ("/", "/index.html", "/api/pair/poll", "/app", "/app/kasper.apk", "/app/Kasper-PC.zip")
 NO_KEY_POST = ("/api/pair/start",)
 PAIR_TTL = 300
 
@@ -96,6 +97,15 @@ class Handler(BaseHTTPRequestHandler):
         if u.path in ("/", "/index.html"):
             with open(os.path.join(BASE, "page.html"), "rb") as f:
                 return self._send(200, body=f.read(), ctype="text/html; charset=utf-8")
+        if u.path == "/app":
+            return self._send(200, body=appupd.page(), ctype="text/html; charset=utf-8")
+        if u.path.startswith("/app/"):
+            return appupd.send_file(self, u.path[5:])
+        if u.path == "/api/app/info":
+            kind = (qs.get("kind") or ["android"])[0]
+            if kind not in appupd.KINDS:
+                return self._send(400, {"error": "kind"})
+            return self._send(200, appupd.info(kind))
         if u.path == "/api/health":
             cfg = kcfg.get()
             return self._send(200, {"ok": True, "name": "Каспер", "version": VERSION,

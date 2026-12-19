@@ -374,11 +374,33 @@ def parse_timer(t, now):
     return None
 
 
+PHONE_NAV = [
+    (r"(назад|вернись назад|нажми назад|шаг назад)", "back", "Назад."),
+    (r"(домой|на главный экран|главный экран|на рабочий стол|сверни приложение|сверни все|сверни это|"
+     r"закрой приложение|закрой это|выйди из приложения)", "home", "Готово."),
+    (r"(недавние|недавние приложения|последние приложения|переключи приложение|открой недавние|"
+     r"список открытых приложений)", "recents", "Открываю недавние."),
+    (r"(открой шторку|покажи уведомления|открой уведомления|уведомления)", "notifications", "Открываю уведомления."),
+    (r"(быстрые настройки|открой быстрые настройки)", "quick_settings", "Открываю."),
+    (r"(прокрути|листай|пролистай|скролль|мотай|опусти)( страницу| экран)?( вниз)?", "scroll_down", "Листаю."),
+    (r"(прокрути|листай|пролистай|скролль|мотай|подними)( страницу| экран)? (вверх|наверх)", "scroll_up", "Листаю."),
+    (r"(заблокируй|выключи) (экран|телефон)|блокировка экрана", "lock", "Блокирую."),
+    (r"(сделай )?(скриншот|снимок экрана)", "screenshot", "Делаю снимок."),
+    (r"(раздели экран|разделить экран|два окна|разделенный экран)", "split", "Готово."),
+]
+
+
 def device_command(t, device, now, ask_more):
     """Команды, которые выполняет само устройство. Возвращает dict ответа или None.
     ask_more(kind) — запомнить, что ждём уточнение."""
     is_pc = device.startswith("pc")
     is_phone = device.startswith("phone")
+
+    # ---------- управление телефоном (нужна «Спец. возможности → Каспер: управление») ----------
+    if is_phone:
+        for rx, cmd, say in PHONE_NAV:
+            if re.fullmatch(rx, t):
+                return dict(say=say, intent="nav_" + cmd, action={"type": "a11y", "cmd": cmd})
 
     # ---------- будильник ----------
     if re.search(r"(отмени|выключи|убери|удали|останови|сними)\s+(все\s+)?(будильник\w*|таймер\w*)", t):
@@ -444,8 +466,41 @@ def device_command(t, device, now, ask_more):
         say = {"pause": "Пауза.", "next": "Следующий трек.", "prev": "Предыдущий трек.", "play": "Включаю."}[media]
         return dict(say=say, intent=f"media_{media}", action={"type": "media", "cmd": media})
 
+    # ---------- яркость и громкость в процентах ----------
+    tt = " ".join(tokens_of(t))
+    UP = r"(прибавь|увеличь|повысь|добавь|подними|подкрути|сделай больше)"
+    DOWN = r"(убавь|уменьши|понизь|снизь|опусти|сделай меньше)"
+    if re.search(r"яркост|ярче|темнее|потемнее|посветлее|светлее", tt):
+        m = re.search(r"(\d{1,3})", tt)
+        num = max(1, min(100, int(m.group(1)))) if m else None
+        if re.search(r"максимум|на полную|максимальн|на всю", tt):
+            cmd, v, say = "set", 100, "Яркость на максимум."
+        elif re.search(r"минимум|минимальн", tt):
+            cmd, v, say = "set", 5, "Яркость на минимум."
+        elif re.search(r"ярче|светлее|посветлее|" + UP, tt):
+            cmd, v = "up", num or 20
+            say = f"Ярче на {v} процентов." if num else "Ярче."
+        elif re.search(r"темнее|потемнее|" + DOWN, tt):
+            cmd, v = "down", num or 20
+            say = f"Темнее на {v} процентов." if num else "Темнее."
+        elif num is not None:
+            cmd, v, say = "set", num, f"Яркость {num} процентов."
+        else:
+            return None
+        return dict(say=say, intent="brightness_" + cmd, action={"type": "brightness", "cmd": cmd, "value": v})
+    if re.search(r"(громкость|звук)\s+(на\s+)?(максимум|полную|всю)", tt):
+        return dict(say="Громкость на максимум.", intent="volume_set", action={"type": "volume", "cmd": "set", "value": 100})
+    if re.search(r"(громкость|звук)\s+(на\s+)?минимум", tt):
+        return dict(say="Громкость на минимум.", intent="volume_set", action={"type": "volume", "cmd": "set", "value": 5})
+    m = re.search(r"(громче|тише|" + UP[1:-1] + "|" + DOWN[1:-1] + r")\D{0,25}?(?:на\s+)?(\d{1,3})\s*(?:процент\w*|%)?", tt)
+    if m and (re.search(r"громче|тише|громкост|звук", tt)):
+        v = max(1, min(100, int(m.group(2))))
+        up = bool(re.match(r"громче|" + UP[1:-1], m.group(1)))
+        return dict(say=f"{'Громче' if up else 'Тише'} на {v} процентов.", intent="volume_up" if up else "volume_down",
+                    action={"type": "volume", "cmd": "up" if up else "down", "value": v})
+
     # ---------- громкость ----------
-    m = re.search(r"(?:громкость|звук)\s+(?:на\s+)?(\d{1,3})", " ".join(tokens_of(t)))
+    m = re.search(r"(?:громкость|звук)\s+(?:на\s+)?(\d{1,3})", tt)
     if m:
         v = max(0, min(100, int(m.group(1))))
         return dict(say=f"Громкость {v} процентов.", intent="volume_set",

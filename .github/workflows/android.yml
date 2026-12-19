@@ -71,7 +71,7 @@ jobs:
       - name: Build APK
         working-directory: android
         env:
-          KS_PASS: ${{ secrets.KS_PASS }}
+          KS_PASS: ${{ secrets.KS_PASS || 'kasper-android-key' }}
         run: gradle assembleRelease --no-daemon --stacktrace
 
       - name: Prepare file

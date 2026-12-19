@@ -7,4 +7,5 @@ crm.py
 devices.py
 learn.py
 page.html
+appupd.py
 update.sh

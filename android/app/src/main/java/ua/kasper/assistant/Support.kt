@@ -166,6 +166,11 @@ class Api(private val base: String, private val key: String) {
 
     fun health(): JSONObject = request("GET", "/api/health", null)
 
+    /** Последняя сборка, которую раздаёт сервер (он сам берёт её с GitHub). */
+    fun appInfo(kind: String): JSONObject = request("GET", "/api/app/info?kind=$kind", null)
+
+    fun appUrl(name: String): String = "$base/app/$name"
+
     /** Обновить сервер с GitHub (он сам перезапустится). */
     fun updateServer(): JSONObject = request("POST", "/api/update", JSONObject())
 

@@ -40,6 +40,8 @@
 </div>
 <div id="log"></div>
 <h2 style="font-size:18px;margin-top:28px">Настройки</h2>
+<p class="sub" id="ver">Версия сервера: …</p>
+<div class="quick"><button id="srvupd">Обновить сервер</button></div>
 <p class="sub">Ключ бесплатного ИИ (Gemini) — для свободного разговора.</p>
 <div class="row"><input id="gk" type="password" placeholder="Вставь ключ (начинается на AIza)" autocomplete="off"><button id="gks">Сохранить</button></div>
 <div class="quick"><button id="llmtest">Проверить ИИ</button></div>
@@ -171,6 +173,26 @@
     var v = document.getElementById('city').value.trim();
     if (!v) return;
     post('/api/config', {city: v}).then(function () { add('Город сохранён: ' + v + ' ✅', 'k'); });
+  };
+  function showVer() {
+    return api('/api/health').then(function (j) {
+      document.getElementById('ver').textContent = 'Версия сервера: ' + j.version; return j.version;
+    });
+  }
+  showVer().catch(function () {});
+  document.getElementById('srvupd').onclick = function () {
+    add('Обновляю сервер… (до минуты)', 'me');
+    post('/api/update', {}).then(function (j) {
+      if (!j.ok) { add('Не получилось ❌ ' + j.error, 'err'); return; }
+      var tries = 0;
+      var t = setInterval(function () {
+        tries++;
+        showVer().then(function (v) {
+          if (tries < 3) return;
+          clearInterval(t); add('Сервер обновлён ✅ Версия ' + v, 'k');
+        }).catch(function () { if (tries > 30) { clearInterval(t); add('Сервер не вернулся. Открой Termux и напиши: kasper restart', 'err'); } });
+      }, 4000);
+    }).catch(function () { add('Нет связи с сервером.', 'err'); });
   };
   document.getElementById('llmtest').onclick = function () {
     add('Проверяю ИИ…', 'me');

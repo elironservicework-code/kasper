@@ -137,6 +137,42 @@ class MainActivity : AppCompatActivity() {
             callPerms.launch(arrayOf(Manifest.permission.READ_CONTACTS, Manifest.permission.CALL_PHONE))
         }
         button("Открывать приложения голосом") { askOverlay() }
+        note("Управление телефоном голосом: «назад», «домой», «недавние», «листай вниз», «открой шторку», «заблокируй экран». " +
+            "Нажми кнопку ниже → «Скачанные приложения» (или «Установленные службы») → «Каспер: управление» → включи.")
+        button("Разрешить менять яркость") {
+            try {
+                startActivity(Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, android.net.Uri.parse("package:$packageName")))
+            } catch (e: Exception) { toast("Открой Настройки → Приложения → Каспер → Изменение системных настроек") }
+        }
+        button("Управление приложениями (Спец. возможности)") {
+            try { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } catch (e: Exception) { toast("Открой Настройки → Спец. возможности") }
+        }
+
+        header("Голос и разговор")
+        val p = Prefs(this)
+        note("Слово пробуждения этого телефона. Например: «Каспер 2» или «Телефон» — тогда на «Каспер» он отзываться не будет.")
+        val wakeIn = EditText(this).apply { setText(p.wakePhrase); hint = "Каспер" }
+        col.addView(wakeIn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        note("Фраза «не слушай» (можно несколько через запятую). «Не слушай 10 минут» — замолчит на 10 минут.")
+        val sleepIn = EditText(this).apply { setText(p.sleepPhrase); hint = "не слушай" }
+        col.addView(sleepIn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        note("Фраза «проснись» (можно несколько через запятую).")
+        val wakeupIn = EditText(this).apply { setText(p.wakeupPhrase); hint = "проснись" }
+        col.addView(wakeupIn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        val convBox = CheckBox(this).apply {
+            text = "Продолжать разговор без слова пробуждения (закончить: «хватит» или «замолчи»)"
+            isChecked = p.conversation
+        }
+        col.addView(convBox)
+        val voiceInfo = note("")
+        button("Сохранить голосовые настройки") {
+            val pp = Prefs(this)
+            pp.wakePhrase = wakeIn.text.toString().ifBlank { "Каспер" }
+            pp.sleepPhrase = sleepIn.text.toString().ifBlank { "не слушай" }
+            pp.wakeupPhrase = wakeupIn.text.toString().ifBlank { "проснись" }
+            pp.conversation = convBox.isChecked
+            voiceInfo.text = "Сохранено ✅ Этот телефон отзывается на «${pp.wakePhrase}»."
+        }
         note("Если приложения всё равно не открываются: «Открыть настройки Каспера в телефоне» → «Другие разрешения» → включи «Отображать всплывающие окна, когда запущено в фоне».")
 
         header("4. Тихий режим: написать текстом")

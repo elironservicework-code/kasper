@@ -139,7 +139,9 @@ class TG:
             d = {}
             async for x in self.client.iter_dialogs(limit=300):
                 if x.name:
-                    d[x.name.lower()] = (x.name, x.entity, bool(x.is_group or x.is_channel))
+                    # 4-е поле: канал (посты + комментарии под ними), а не обычная группа
+                    d[x.name.lower()] = (x.name, x.entity, bool(x.is_group or x.is_channel),
+                                         bool(x.is_channel and not x.is_group))
             return d
         self.dialogs = self._run(load())
         self.dialogs_ts = time.time()
@@ -169,8 +171,16 @@ class TG:
             found = self.find(name)
             if not found:
                 return 0
-            title, ent, grp = found
+            title, ent, grp, bcast = found
             since = time.time() - hours * 3600
+
+            def who_of(m):
+                s = m.sender
+                who = ""
+                if s is not None:
+                    who = " ".join(x for x in (getattr(s, "first_name", "") or getattr(s, "title", ""),
+                                               getattr(s, "last_name", "") or "") if x)
+                return who or (getattr(m, "post_author", None) or "")
 
             async def read():
                 out = []
@@ -180,13 +190,31 @@ class TG:
                         break
                     if not m.message:
                         continue
-                    s = m.sender
-                    who = ""
-                    if s is not None:
-                        who = " ".join(x for x in (getattr(s, "first_name", "") or getattr(s, "title", ""),
-                                                   getattr(s, "last_name", "") or "") if x)
-                    out.append({"pkg": "telegram", "chat": title, "sender": who or (m.post_author or ""),
+                    out.append({"pkg": "telegram", "chat": title, "sender": who_of(m),
                                 "text": m.message, "ts": ts, "group": grp, "src": "tg"})
+                # Комментарии к постам канала. Часто вся информация именно там — под последним постом,
+                # а сам пост может быть старым. Берём несколько последних постов с комментариями
+                # и читаем свежие комментарии (за то же время).
+                if bcast:
+                    posts = 0
+                    async for post in self.client.iter_messages(ent, limit=10):
+                        r = getattr(post, "replies", None)
+                        if not r or not getattr(r, "comments", False) or not getattr(r, "replies", 0):
+                            continue
+                        try:
+                            async for c in self.client.iter_messages(ent, reply_to=post.id, limit=1000):
+                                ts = c.date.timestamp()
+                                if ts < since:
+                                    break
+                                if not c.message:
+                                    continue
+                                out.append({"pkg": "telegram", "chat": title, "sender": who_of(c),
+                                            "text": c.message, "ts": ts, "group": True, "src": "tg"})
+                        except Exception as e:      # нет доступа к обсуждению и т.п.
+                            log.warning("tg comments: %s", e)
+                        posts += 1
+                        if posts >= 3:
+                            break
                 return out
             items = self._run(read(), 90)
             self.fetched[key] = time.time()

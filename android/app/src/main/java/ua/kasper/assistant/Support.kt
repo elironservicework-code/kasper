@@ -40,6 +40,10 @@ class Prefs(ctx: Context) {
     var msgOn: Boolean
         get() = sp.getBoolean("msg_on", false)
         set(v) = sp.edit().putBoolean("msg_on", v).apply()
+    /** Держать кнопку Каспера на часах: если уведомление закрыли — вернуть его. */
+    var watchKeep: Boolean
+        get() = sp.getBoolean("watch_keep", false)
+        set(v) = sp.edit().putBoolean("watch_keep", v).apply()
     var enabled: Boolean
         get() = sp.getBoolean("enabled", false)
         set(v) = sp.edit().putBoolean("enabled", v).apply()
@@ -367,6 +371,14 @@ object Notifs {
             .addAction(replyAction(ctx))
             .build()
         try { NotificationManagerCompat.from(ctx).notify(WATCH_ID, n) } catch (e: SecurityException) {}
+    }
+
+    /** Вернуть кнопку на часы, если её закрыли (вызывается раз в минуту). */
+    fun watchEnsure(ctx: Context) {
+        if (!Prefs(ctx).watchKeep || Build.VERSION.SDK_INT < 23) return
+        val nm = ctx.getSystemService(NotificationManager::class.java)
+        val shown = try { nm.activeNotifications.any { it.id == WATCH_ID } } catch (e: Exception) { true }
+        if (!shown) watchPrompt(ctx)
     }
 
     fun openApp(ctx: Context): PendingIntent = PendingIntent.getActivity(

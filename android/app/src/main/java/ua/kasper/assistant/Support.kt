@@ -355,6 +355,20 @@ object Notifs {
         try { NotificationManagerCompat.from(ctx).notify(WATCH_ID, n) } catch (e: SecurityException) {}
     }
 
+    /** Положить на часы заметное уведомление с кнопкой «Сказать» (Galaxy Wearable пересылает его на часы). */
+    fun watchPrompt(ctx: Context) {
+        channels(ctx)
+        val n = NotificationCompat.Builder(ctx, CH_WATCH)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentTitle("Каспер")
+            .setContentText("Нажмите «Сказать» и продиктуйте команду")
+            .setContentIntent(openApp(ctx))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .addAction(replyAction(ctx))
+            .build()
+        try { NotificationManagerCompat.from(ctx).notify(WATCH_ID, n) } catch (e: SecurityException) {}
+    }
+
     fun openApp(ctx: Context): PendingIntent = PendingIntent.getActivity(
         ctx, 0, Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
@@ -369,6 +383,7 @@ object Notifs {
             .setContentIntent(openApp(ctx))
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .addAction(replyAction(ctx))          // «Сказать» — ответить Касперу прямо с часов
             .build()
         try {
             NotificationManagerCompat.from(ctx).notify(alertId++, n)

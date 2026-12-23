@@ -34,6 +34,7 @@ import obd                       # noqa: E402
 import cluster                   # noqa: E402
 import msgs                      # noqa: E402
 import tg                        # noqa: E402
+import alerts                    # noqa: E402
 
 VERSION = "1.1.0"
 ALLOWED_NETS = [ipaddress.ip_network(n) for n in (
@@ -468,6 +469,7 @@ def main():
         return len(online)
 
     srv.brain.send_to_pc = send_to_pc
+    threading.Thread(target=alerts.ALERTS.run, args=(srv,), daemon=True).start()
     srv.brain.tg = tg.TG()
     threading.Thread(target=srv.brain.tg.start, args=(kcfg.get(),), daemon=True).start()
     threading.Thread(target=srv.brain.tg.loop_watch, args=(kcfg.get,), daemon=True).start()

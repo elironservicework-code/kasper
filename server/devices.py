@@ -13,10 +13,17 @@ from rutext import normalize
 
 def names(cfg):
     n = cfg.get("device_names")
-    return dict(n) if isinstance(n, dict) else {}
+    n = dict(n) if isinstance(n, dict) else {}
+    if (cfg.get("tv_addr") or "").strip():
+        n["tv"] = (cfg.get("tv_name") or "").strip() or "Телевизор"
+    return n
 
 
 def kind_name(dev):
+    if dev.startswith("tv"):
+        return "телевизор"
+    if dev.startswith("watch"):
+        return "часы"
     return "компьютер" if dev.startswith("pc") else "телефон"
 
 
@@ -26,7 +33,7 @@ def name_of(dev, cfg):
 
 def set_name(dev, name):
     cfg = dict(kcfg.get())
-    n = names(cfg)
+    n = dict(cfg.get("device_names") or {})
     key = normalize(name)
     for d in [d for d, v in n.items() if normalize(v) == key and d != dev]:
         n.pop(d)                      # одно название — одно устройство
@@ -56,16 +63,20 @@ def find_target(text, cfg):
     t = re.sub(r"^(каспер|эй каспер)\s*", "", t)
     toks = t.split()
     best = None
-    for dev, nm in names(cfg).items():
-        nw = normalize(nm or "").split()
+    cands = [(d, normalize(nm or "").split()) for d, nm in names(cfg).items()]
+    if any(d == "tv" for d, _ in cands):
+        cands += [("tv", [w]) for w in ("телевизор", "телик", "телек", "тв")]
+    for dev, nw in cands:
         n = len(nw)
         if not n:
             continue
         for i in range(len(toks) - n + 1):
             if not all(_word_match(nw[j], toks[i + j]) for j in range(n)):
                 continue
+            if dev == "tv" and n == 1 and len(nw[0]) <= 3 and toks[i] != nw[0]:
+                continue          # «тв» — только отдельным словом, не «твой»
             start = i - 1 if i > 0 and toks[i - 1] in PREP else i
-            if start != 0 and start == i:
+            if start != 0 and start == i and dev != "tv":
                 continue          # в середине фразы без «на/в» — это, скорее всего, не название
             if best is None or n > best[3]:
                 best = (dev, start, i + n, n)

@@ -57,6 +57,7 @@ class KasperService : Service() {
         const val NOTIF_ID = 1
         const val ACTION_STOP = "ua.kasper.STOP"
         const val ACTION_LISTEN = "ua.kasper.LISTEN"
+        const val ACTION_REPLY = "ua.kasper.REPLY"
         const val ACTION_TEXT = "ua.kasper.TEXT"
         const val EXTRA_TEXT = "text"
         @Volatile var DEVICE = "phone"
@@ -178,6 +179,12 @@ class KasperService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_LISTEN -> main.post { if (running && model != null) listenCommand("Слушаю") }
+            ACTION_REPLY -> {
+                // ответ из уведомления — например, продиктованный на часах
+                val t = androidx.core.app.RemoteInput.getResultsFromIntent(intent)
+                    ?.getCharSequence(Notifs.KEY_REPLY)?.toString()?.trim()
+                if (!t.isNullOrEmpty()) main.post { if (running) process(t, guessLang(t, prefs.lang), true) }
+            }
             ACTION_TEXT -> intent.getStringExtra(EXTRA_TEXT)?.let { t ->
                 main.post { if (running) process(t, guessLang(t, prefs.lang)) }
             }
@@ -545,7 +552,7 @@ class KasperService : Service() {
     private fun trf(s: String, arg: String) = tr(s).format(arg)
 
     // ------------------------------------------------------------ обработка
-    private fun process(text: String, l: String) {
+    private fun process(text: String, l: String, fromWatch: Boolean = false) {
         dialogNext = false
         val low = Phrases.words(text).joinToString(" ")
         if (Phrases.words(text).size <= 7 &&
@@ -590,6 +597,7 @@ class KasperService : Service() {
                 if (silent) { inDialog = false; startWake(); return@post }
                 val spoken = if (l == "uk") UK_LOCAL[say] ?: say else say
                 if (spoken.isNotBlank()) replyListener?.invoke(text, spoken)
+                if (fromWatch) Notifs.watchReply(this, text, spoken.ifBlank { "Готово." })
                 val after: () -> Unit = { afterReply(expect) }
                 val a = action
                 if (a != null) runAction(a, spoken, sayLang, after)
@@ -632,6 +640,14 @@ class KasperService : Service() {
                 prefs.lang = v
                 lang = v
                 speakNow(say, v, after)
+            }
+            "url" -> {
+                PhoneActions.openUrl(this, a.optString("app_url"), a.optString("url"), a.optString("pkg"))
+                speakNow(say, sayLang, after)
+            }
+            "msg_reply" -> {
+                val ok = KasperNotifs.reply(this, a.optString("app"), a.optString("chat"), a.optString("text"))
+                speakNow(if (ok) tr("Отправил.") else tr("Не получилось ответить: уведомление от этого чата уже закрыто. Откройте чат и ответьте сами."), sayLang, after)
             }
             "brightness" -> {
                 val ok = PhoneActions.brightness(this, a.optString("cmd", "set"), a.optInt("value", 20))
@@ -713,8 +729,49 @@ class KasperService : Service() {
                 val a = items.getJSONObject(i)
                 main.post { runRemote(a) }
             }
+            serverOk()
+        } catch (e: Api.AuthError) {
         } catch (e: Exception) {
-            // нет связи — попробуем позже
+            serverFail()
+        }
+    }
+
+    // ------------------------------------------------------------ связь с сервером
+    private var failSince = 0L
+    private var failWarned = false
+    private var lastHealth = 0L
+
+    private fun serverOk() {
+        val now = System.currentTimeMillis()
+        if (failWarned) {
+            Notifs.alert(this, "Каспер", "✅ Связь с сервером восстановилась.")
+            failWarned = false
+        }
+        failSince = 0L
+        when (Api.lastSwitch) {
+            "backup" -> Notifs.alert(this, "Каспер", "Основной сервер не отвечает — работаю через резервный.")
+            "primary" -> Notifs.alert(this, "Каспер", "Основной сервер снова на связи.")
+        }
+        Api.lastSwitch = ""
+        if (now - lastHealth > 10 * 60_000L) {
+            lastHealth = now
+            try {
+                val h = Api.fromPrefs(this)?.health()
+                val b = h?.optString("backup_url") ?: ""
+                if (h != null && h.optString("role") != "backup" && b != prefs.backup) prefs.backup = b
+            } catch (e: Exception) {}
+        }
+    }
+
+    private fun serverFail() {
+        val now = System.currentTimeMillis()
+        if (failSince == 0L) failSince = now
+        if (!failWarned && now - failSince > 3 * 60_000L && Net.internetOk()) {
+            failWarned = true
+            val t = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date(failSince))
+            Notifs.alert(this, "Каспер: сервер не отвечает",
+                "Нет связи с сервером с $t. Возможно, телефон-сервер разрядился, дома пропал свет или интернет, " +
+                    "или выключен Tailscale.")
         }
     }
 
@@ -732,6 +789,13 @@ class KasperService : Service() {
                 }
                 "a11y" -> KasperA11y.instance?.run(a.optString("cmd"))
                 "brightness" -> PhoneActions.brightness(this, a.optString("cmd", "set"), a.optInt("value", 20))
+                "url" -> PhoneActions.openUrl(this, a.optString("app_url"), a.optString("url"), a.optString("pkg"))
+                "alert" -> Notifs.alert(this, "Каспер", a.optString("text"))
+                "msg_reply" -> {
+                    val ok = KasperNotifs.reply(this, a.optString("app"), a.optString("chat"), a.optString("text"))
+                    Notifs.alert(this, "Каспер", if (ok) "Ответ отправлен в «${a.optString("chat")}»."
+                        else "Не получилось ответить в «${a.optString("chat")}»: уведомление уже закрыто.")
+                }
             }
         } catch (e: Exception) {
             Log.w(TAG, "remote action", e)
@@ -880,6 +944,7 @@ class KasperService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(Notifs.openApp(this))
+            .addAction(Notifs.replyAction(this))
             .addAction(0, "Говорить", listen)
             .addAction(0, "Выключить", stop)
             .build()

@@ -161,6 +161,27 @@ class MainActivity : AppCompatActivity() {
             try { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } catch (e: Exception) { toast("Открой Настройки → Спец. возможности") }
         }
 
+        header("Сообщения (Telegram, Viber, Work.ua…)")
+        note("Каспер сможет читать вам новые сообщения, искать в них и отвечать (только после вашего «да»). " +
+            "Текст сообщений из уведомлений уходит только на ваш сервер Каспера и сам удаляется через 3 дня.")
+        val msgBox = CheckBox(this).apply {
+            text = "Разрешаю Касперу читать мои сообщения"
+            isChecked = Prefs(this@MainActivity).msgOn
+            setOnCheckedChangeListener { _, on ->
+                Prefs(this@MainActivity).msgOn = on
+                io.execute { try { Api.fromPrefs(this@MainActivity)?.msgSettings(on) } catch (e: Exception) {} }
+                if (on && !KasperNotifs.allowed(this@MainActivity)) {
+                    toast("Найдите в списке «Каспер» и включите доступ к уведомлениям")
+                    try { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) } catch (e: Exception) {}
+                }
+            }
+        }
+        col.addView(msgBox)
+        button("Доступ к уведомлениям (для чтения сообщений)") {
+            try { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
+            catch (e: Exception) { toast("Открой Настройки → Уведомления → Доступ к уведомлениям → Каспер") }
+        }
+
         header("Голос и разговор")
         val p = Prefs(this)
         note("Слово пробуждения этого телефона. Например: «Каспер 2» или «Телефон» — тогда на «Каспер» он отзываться не будет.")

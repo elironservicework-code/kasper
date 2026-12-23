@@ -189,6 +189,14 @@ class MainActivity : AppCompatActivity() {
             Notifs.watchPrompt(this)
             toast("Отправил. Посмотрите уведомления на часах.")
         }
+        col.addView(CheckBox(this).apply {
+            text = "Всегда держать кнопку Каспера на часах (если закрыли — вернуть через минуту)"
+            isChecked = Prefs(this@MainActivity).watchKeep
+            setOnCheckedChangeListener { _, on ->
+                Prefs(this@MainActivity).watchKeep = on
+                if (on) Notifs.watchPrompt(this@MainActivity)
+            }
+        })
 
         header("Голос и разговор")
         val p = Prefs(this)

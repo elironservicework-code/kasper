@@ -194,15 +194,17 @@ object PhoneActions {
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             if (i.resolveActivity(ctx.packageManager) == null && i.`package` != null) continue
             if (Build.VERSION.SDK_INT < 23 || Settings.canDrawOverlays(ctx) || KasperA11y.instance != null) {
-                try { ctx.startActivity(i); return true } catch (e: Exception) { continue }
+                try { ctx.startActivity(i) } catch (e: Exception) { continue }
+                // Xiaomi может молча не открыть окно из фона — оставляем запасное уведомление
+                if (!Build.MANUFACTURER.equals("xiaomi", true) || ctx is android.app.Activity) return true
             }
             val pi = PendingIntent.getActivity(ctx, 51, i, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
             Notifs.channels(ctx)
             val n = NotificationCompat.Builder(ctx, Notifs.CH_ALERT)
                 .setSmallIcon(android.R.drawable.ic_dialog_map)
-                .setContentTitle("Открыть карту")
-                .setContentText("Нажми, чтобы открыть")
-                .setContentIntent(pi).setAutoCancel(true)
+                .setContentTitle("Каспер: открыть")
+                .setContentText("Нажмите, чтобы открыть " + (i.data?.host?.removePrefix("www.") ?: "ссылку"))
+                .setContentIntent(pi).setAutoCancel(true).setTimeoutAfter(120_000)
                 .setPriority(NotificationCompat.PRIORITY_HIGH).build()
             try { NotificationManagerCompat.from(ctx).notify(51, n) } catch (e: SecurityException) {}
             return false

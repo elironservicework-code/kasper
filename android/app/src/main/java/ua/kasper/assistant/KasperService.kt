@@ -169,6 +169,7 @@ class KasperService : Service() {
         io.execute { loadModels() }
         poller.scheduleWithFixedDelay({ pollReminders() }, 10, 30, TimeUnit.SECONDS)
         poller.scheduleWithFixedDelay({ pollInbox() }, 5, 5, TimeUnit.SECONDS)
+        poller.scheduleWithFixedDelay({ try { Notifs.watchEnsure(this) } catch (e: Exception) {} }, 20, 60, TimeUnit.SECONDS)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {

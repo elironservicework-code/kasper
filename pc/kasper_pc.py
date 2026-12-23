@@ -60,6 +60,7 @@ import actions  # noqa: E402
 import updater  # noqa: E402
 
 WAKE_RE = re.compile(r"касп[еэи]р\S*")
+TV_RE = re.compile(r"\b(телевиз\w*|телевіз\w*|телик\w*|телек\w*|тв)\b")
 NAME_HINT_RE = re.compile(r"(назов|назв|переимену|перейменуй|назнач|(дай|задай|поставь|установи|смени|измени|поменяй|сделай) "
                           r"(имя|название|назву)|присвой|называется|називається)"
                           r".{0,25}(устройств|пристр|компь?ютер|комп.?ютер|ноутбук|ноут\b|пк\b)")
@@ -132,6 +133,15 @@ def load_cfg():
         return {"base": "", "key": "", "autostart": True}
 
 
+def internet_ok():
+    """Есть ли у компьютера интернет (а не только связь с сервером)."""
+    try:
+        with urllib.request.urlopen("https://www.google.com/generate_204", timeout=6):
+            return True
+    except Exception:
+        return False
+
+
 def save_cfg(cfg):
     tmp = CFG_PATH + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -159,8 +169,39 @@ class Server:
     def __init__(self, cfg):
         self.cfg = cfg
 
+    use_backup = False
+    next_primary_try = 0.0
+    switched = ""
+
     def _req(self, method, path, body=None, key=True, timeout=30):
-        url = self.cfg["base"].rstrip("/") + path
+        """Запрос к основному серверу; если он не отвечает — к резервному (раз в минуту пробуем основной)."""
+        primary = self.cfg["base"].rstrip("/")
+        backup = (self.cfg.get("backup") or "").rstrip("/")
+        now = time.time()
+        order = [backup] if (Server.use_backup and backup and now < Server.next_primary_try) else [primary, backup]
+        err = None
+        for b in order:
+            if not b:
+                continue
+            try:
+                r = self._req_to(b, method, path, body, key, timeout)
+            except urllib.error.HTTPError:
+                raise
+            except Exception as e:
+                err = e
+                continue
+            if b == primary and Server.use_backup:
+                Server.use_backup, Server.switched = False, "primary"
+            if b == backup:
+                if not Server.use_backup:
+                    Server.use_backup, Server.switched = True, "backup"
+                if len(order) > 1:
+                    Server.next_primary_try = now + 60
+            return r
+        raise err or OSError("нет адреса сервера")
+
+    def _req_to(self, base, method, path, body, key, timeout):
+        url = base + path
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(url, data=data, method=method)
         req.add_header("Content-Type", "application/json")
@@ -622,7 +663,9 @@ class Kasper:
         self.ui.status("Думаю…")
         try:
             # «назови этот компьютер …» — это имя для Каспера, а не переименование файла
-            p = None if NAME_HINT_RE.search(text.lower()) else actions.plan(text, self.last_undo, lang)
+            # команда для телевизора — её выполняет сервер, а не этот компьютер
+            p = None if (NAME_HINT_RE.search(text.lower()) or TV_RE.search(text.lower())) \
+                else actions.plan(text, self.last_undo, lang)
         except Exception:
             log.exception("разбор команды")
             p = None
@@ -754,10 +797,52 @@ class Kasper:
             try:
                 items = self.server.inbox()
             except Exception:
+                self.server_fail()
                 continue
+            self.server_ok()
             for a in items:
                 log.info("команда с телефона: %s", a)
+                if a.get("type") == "alert":
+                    self.ui.notify(a.get("text", ""), "Каспер")
+                    self.ui.show("Каспер: " + a.get("text", ""))
+                    continue
                 self.do_action(a, None, voice=False, remote=True)
+
+    # --- связь с сервером
+    fail_since = 0.0
+    fail_warned = False
+    last_health = 0.0
+
+    def server_ok(self):
+        if self.fail_warned:
+            self.ui.notify("✅ Связь с сервером восстановилась.", "Каспер")
+            self.fail_warned = False
+        self.fail_since = 0.0
+        if Server.switched == "backup":
+            self.ui.notify("Основной сервер не отвечает — работаю через резервный.", "Каспер")
+        elif Server.switched == "primary":
+            self.ui.notify("Основной сервер снова на связи.", "Каспер")
+        Server.switched = ""
+        if time.time() - self.last_health > 600:
+            self.last_health = time.time()
+            try:
+                h = self.server._req("GET", "/api/health", timeout=8)
+                b = h.get("backup_url") or ""
+                if h.get("role") != "backup" and b != self.cfg.get("backup", ""):
+                    self.cfg["backup"] = b
+                    save_cfg(self.cfg)
+            except Exception:
+                pass
+
+    def server_fail(self):
+        now = time.time()
+        if not self.fail_since:
+            self.fail_since = now
+        if not self.fail_warned and now - self.fail_since > 180 and internet_ok():
+            self.fail_warned = True
+            t = time.strftime("%H:%M", time.localtime(self.fail_since))
+            self.ui.notify(f"Нет связи с сервером с {t}. Возможно, телефон-сервер разрядился, дома пропал свет "
+                           "или интернет, или выключен Tailscale.", "Каспер: сервер не отвечает")
 
     def reply(self, text, voice=True, expect=False, translate=True):
         if translate:
@@ -939,10 +1024,10 @@ class UI:
             self.dialog.see("end")
         self.later(f)
 
-    def notify(self, s):
+    def notify(self, s, title="Каспер напоминает"):
         try:
             if self.icon:
-                self.icon.notify(s, "Каспер напоминает")
+                self.icon.notify(s, title)
         except Exception:
             pass
 

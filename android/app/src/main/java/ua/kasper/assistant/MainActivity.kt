@@ -402,9 +402,15 @@ class MainActivity : AppCompatActivity() {
         dialogView.text = "Ты: $t\nКаспер: …"
         io.execute {
             val l = if (Regex("[іїєґ]").containsMatchIn(t.lowercase())) "uk" else "ru"
-            val a = try { api.ask(t, KasperService.DEVICE, l).optString("say") }
+            var act: org.json.JSONObject? = null
+            val a = try { api.ask(t, KasperService.DEVICE, l).also { act = it.optJSONObject("action") }.optString("say") }
                     catch (e: Exception) { Offline.answer(t) ?: "Нет связи с сервером." }
-            runOnUiThread { dialogView.text = "Ты: $t\nКаспер: $a" }
+            runOnUiThread {
+                dialogView.text = "Ты: $t\nКаспер: $a"
+                val x = act
+                if (x != null && x.optString("type") == "url")
+                    PhoneActions.openUrl(this, x.optString("app_url"), x.optString("url"), x.optString("pkg"))
+            }
         }
     }
 

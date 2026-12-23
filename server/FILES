@@ -18,6 +18,8 @@ cluster.py
 shop.py
 msgs.py
 tg.py
+alerts.py
+hours.py
 kb_electrics.md
 kb_electronics.md
 kb_circuits.md

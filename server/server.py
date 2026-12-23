@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import subprocess
+import threading
 import secrets
 import sys
 import time
@@ -27,8 +28,14 @@ from rutext import normalize     # noqa: E402
 import lang_uk                   # noqa: E402
 import devices                   # noqa: E402
 import appupd                    # noqa: E402
+import tv                        # noqa: E402
+import kb                        # noqa: E402
+import obd                       # noqa: E402
+import cluster                   # noqa: E402
+import msgs                      # noqa: E402
+import tg                        # noqa: E402
 
-VERSION = "0.8.0"
+VERSION = "1.1.0"
 ALLOWED_NETS = [ipaddress.ip_network(n) for n in (
     "127.0.0.0/8", "::1/128", "100.64.0.0/10", "fd7a:115c:a1e0::/48")]
 MAX_BODY = 16 * 1024
@@ -65,8 +72,27 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        self._cors()
         self.end_headers()
         self.wfile.write(data)
+
+    def _cors(self):
+        # программа Каспера на часах (Tizen) — это «страница из файла»: разрешаем только ей
+        o = self.headers.get("Origin") or ""
+        if o == "null" or o.startswith(("file:", "app:", "wgt:")):
+            self.send_header("Access-Control-Allow-Origin", o)
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Kasper-Key")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST")
+
+    def do_OPTIONS(self):
+        if not self._allowed_ip():
+            self.send_response(403)
+            self.end_headers()
+            return
+        self.send_response(204)
+        self._cors()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def _json_body(self):
         n = int(self.headers.get("Content-Length") or 0)
@@ -101,6 +127,21 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, body=appupd.page(), ctype="text/html; charset=utf-8")
         if u.path.startswith("/app/"):
             return appupd.send_file(self, u.path[5:])
+        if u.path == "/api/msg/status":
+            cfg = kcfg.get()
+            return self._send(200, {"on": msgs.enabled(cfg), "keep_hours": msgs.keep_hours(cfg),
+                                    "count": msgs.count(), "watch_groups": cfg.get("watch_groups") or [],
+                                    "watch_hours": cfg.get("watch_hours") or 3,
+                                    "tg": self.server.brain.tg.status(cfg)})
+        if u.path == "/api/status":
+            st = self.server.monitor.status()
+            st["version"] = VERSION
+            return self._send(200, st)
+        if u.path == "/api/sync/export":
+            return self._send(200, cluster.export_state(self.server.store))
+        if u.path == "/api/kb/list":
+            return self._send(200, {"bases": kb.base_list(), "recipes": len(kb.recipes()),
+                                    "builtin": list(kb.BUILTIN), "obd": len(obd.CODES)})
         if u.path == "/api/app/info":
             kind = (qs.get("kind") or ["android"])[0]
             if kind not in appupd.KINDS:
@@ -112,7 +153,10 @@ class Handler(BaseHTTPRequestHandler):
                                     "llm": bool(cfg.get("gemini_api_key")), "city": cfg.get("city"),
                                     "roapp": bool(cfg.get("roapp_api_key")),
                                     "friends": self.server.brain.crm_fs.configured(),
-                                    "llm_error": self.server.brain.llm.last_error})
+                                    "llm_error": self.server.brain.llm.last_error,
+                                    "role": cfg.get("role") or "primary",
+                                    "backup_url": cfg.get("backup_url") or "",
+                                    "primary_url": cfg.get("primary_url") or ""})
         if u.path == "/api/reminders/due":
             device = (qs.get("device", ["unknown"])[0])[:40]
             self.server.known[device] = time.time()
@@ -149,7 +193,19 @@ class Handler(BaseHTTPRequestHandler):
         g = self._guard(need_key=urlparse(self.path).path not in NO_KEY_POST)
         if not g:
             return
-        u, _ = g
+        u, qs = g
+        if u.path == "/api/kb/upload":
+            # файл в базу знаний: тело запроса — сам файл (до 30 МБ)
+            n = int(self.headers.get("Content-Length") or 0)
+            if n <= 0 or n > 30 * 1024 * 1024:
+                return self._send(200, {"ok": False, "error": "файл пустой или больше 30 МБ"})
+            data = self.rfile.read(n)
+            base = (qs.get("base") or ["Мои документы"])[0]
+            name = (qs.get("name") or ["файл.txt"])[0]
+            try:
+                return self._send(200, kb.add_doc(base, name, data))
+            except Exception as e:
+                return self._send(200, {"ok": False, "error": str(e)[:200]})
         body = self._json_body()
         device = str(body.get("device") or "unknown")[:40]
         if u.path == "/api/ask":
@@ -160,7 +216,7 @@ class Handler(BaseHTTPRequestHandler):
             cfg = kcfg.get()
             known = self.server.known
             target, ttext = devices.find_target(text, cfg)
-            if target == device or target not in known:
+            if target == device or (target not in known and target != "tv"):
                 target = target if target == device else None
             norm = normalize(text).replace("каспер", "").strip()
             now = time.time()
@@ -174,7 +230,7 @@ class Handler(BaseHTTPRequestHandler):
                 if prev and prev[0] == target and now - prev[1] < 6:
                     return self._send(200, silent)
                 recent[norm] = (device, now)
-                if now - known.get(target, 0) < 40:
+                if target != "tv" and now - known.get(target, 0) < 40:
                     # названное устройство на связи — даём ему шанс ответить самому
                     for _ in range(8):
                         time.sleep(0.2)
@@ -191,7 +247,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.seen.setdefault(device, [0, 0])[1] = now
             brain = self.server.brain
             try:
-                if target and target != device and target.startswith("pc"):
+                if target == "tv":
+                    say = tv.handle(ttext, cfg)
+                    res = {"say": say, "intent": "tv", "expect_reply": False, "action": None}
+                elif target and target != device and target.startswith("pc"):
                     # компьютер сам разберёт команду (окна, вкладки, папки) и ответит своим голосом
                     self.server.inbox.setdefault(target, []).append({"type": "steps", "steps": [ttext]})
                     res = {"say": f"Передал на «{devices.name_of(target, cfg)}».", "intent": "routed",
@@ -207,6 +266,8 @@ class Handler(BaseHTTPRequestHandler):
                     if a and a.get("type") != "lang":
                         self.server.inbox.setdefault(target, []).append(a)
                         res["action"] = None
+                    if target.startswith("watch") and res.get("say"):
+                        self.server.inbox.setdefault(target, []).append({"type": "say", "text": res["say"]})
                     res["say"] = f"{devices.name_of(target, cfg)}: {res.get('say', '')}"
                 else:
                     res = brain.handle(ttext if target else text, device, lang)
@@ -238,16 +299,84 @@ class Handler(BaseHTTPRequestHandler):
             p["approved"] = True
             logging.getLogger("kasper").info("подключено устройство %s", p["name"])
             return self._send(200, {"ok": True, "name": p["name"]})
+        if u.path == "/api/msg/add":
+            items = body.get("items") or []
+            return self._send(200, {"ok": True, "added": msgs.add(device, items if isinstance(items, list) else [],
+                                                                  kcfg.get())})
+        if u.path == "/api/msg/settings":
+            cfg = dict(kcfg.get())
+            if "on" in body:
+                cfg["msg_on"] = bool(body["on"])
+            if "keep_hours" in body:
+                cfg["msg_keep_hours"] = max(1, min(336, int(body["keep_hours"] or 72)))
+            if "watch_hours" in body:
+                cfg["watch_hours"] = max(1, min(48, int(body["watch_hours"] or 3)))
+            if "watch_groups" in body:
+                cfg["watch_groups"] = [str(g).strip()[:80] for g in body["watch_groups"] if str(g).strip()][:5]
+            kcfg.save(cfg)
+            if body.get("wipe"):
+                msgs.wipe()
+            return self._send(200, {"ok": True})
+        if u.path.startswith("/api/tg/"):
+            t = self.server.brain.tg
+            cfg = dict(kcfg.get())
+            try:
+                if u.path == "/api/tg/keys":
+                    cfg["tg_api_id"] = str(body.get("api_id") or "").strip()[:20]
+                    cfg["tg_api_hash"] = str(body.get("api_hash") or "").strip()[:64]
+                    kcfg.save(cfg)
+                    t.client = None
+                    return self._send(200, {"ok": True})
+                if u.path == "/api/tg/code":
+                    return self._send(200, t.send_code(cfg, str(body.get("phone") or "")))
+                if u.path == "/api/tg/login":
+                    return self._send(200, t.sign_in(cfg, str(body.get("code") or ""), str(body.get("password") or "")))
+                if u.path == "/api/tg/logout":
+                    t.logout()
+                    return self._send(200, {"ok": True})
+            except Exception as e:
+                return self._send(200, {"ok": False, "error": str(e)[:200]})
         if u.path == "/api/config":
             cfg = dict(kcfg.get())
             changed = []
-            for name in ("gemini_api_key", "city", "roapp_api_key", "fs_url", "fs_email", "fs_password"):
+            for name in ("gemini_api_key", "city", "roapp_api_key", "fs_url", "fs_email", "fs_password",
+                         "tv_addr", "tv_name", "tv_browser"):
                 if name in body:
                     cfg[name] = str(body[name]).strip()[:200]
                     changed.append(name)
             if changed:
                 kcfg.save(cfg)
             return self._send(200, {"ok": True, "changed": changed})
+        if u.path == "/api/sync/register":
+            # резервный сервер сообщает о себе: запоминаем его адрес для устройств
+            port = int(body.get("port") or 8765)
+            url = f"http://{self.client_address[0]}:{port}"
+            self.server.backup_seen = time.time()
+            cfg = kcfg.get()
+            if cfg.get("backup_url") != url:
+                c = dict(cfg)
+                c["backup_url"] = url
+                kcfg.save(c)
+                logging.getLogger("kasper").info("резервный сервер: %s", url)
+            return self._send(200, {"ok": True})
+        if u.path == "/api/sync/merge":
+            return self._send(200, {"ok": True, "added": cluster.merge_changes(self.server.store, body)})
+        if u.path == "/api/sync/become_backup":
+            try:
+                code = cluster.make_backup_of(str(body.get("primary") or ""), self.server)
+            except Exception as e:
+                return self._send(200, {"ok": False, "error": f"основной сервер не ответил: {e}"[:200]})
+            return self._send(200, {"ok": True, "code": code})
+        if u.path == "/api/sync/stop_backup":
+            c = dict(kcfg.get())
+            c.pop("role", None)
+            c.pop("primary_url", None)
+            kcfg.save(c)
+            return self._send(200, {"ok": True})
+        if u.path == "/api/kb/delete":
+            return self._send(200, kb.delete(str(body.get("base") or ""), body.get("doc") or None))
+        if u.path == "/api/tv_test":
+            return self._send(200, tv.test(kcfg.get()))
         if u.path == "/api/crm_test":
             ro = self.server.brain.crm_ro
             if not ro.configured():
@@ -339,6 +468,13 @@ def main():
         return len(online)
 
     srv.brain.send_to_pc = send_to_pc
+    srv.brain.tg = tg.TG()
+    threading.Thread(target=srv.brain.tg.start, args=(kcfg.get(),), daemon=True).start()
+    threading.Thread(target=srv.brain.tg.loop_watch, args=(kcfg.get,), daemon=True).start()
+    srv.backup_seen = None
+    srv.monitor = cluster.Monitor(srv)
+    threading.Thread(target=srv.monitor.run, daemon=True).start()
+    threading.Thread(target=cluster.Sync(srv).run, daemon=True).start()
     logging.getLogger("kasper").info("Каспер %s запущен на порту %s", VERSION, cfg.get("port"))
     srv.serve_forever()
 

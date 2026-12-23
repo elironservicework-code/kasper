@@ -32,6 +32,14 @@ class Prefs(ctx: Context) {
     var key: String
         get() = sp.getString("key", "") ?: ""
         set(v) = sp.edit().putString("key", v).apply()
+    /** Адрес резервного сервера (сервер сам сообщает его). */
+    var backup: String
+        get() = sp.getString("backup", "") ?: ""
+        set(v) = sp.edit().putString("backup", v).apply()
+    /** Пользователь разрешил пересылать уведомления мессенджеров на сервер Каспера. */
+    var msgOn: Boolean
+        get() = sp.getBoolean("msg_on", false)
+        set(v) = sp.edit().putBoolean("msg_on", v).apply()
     var enabled: Boolean
         get() = sp.getBoolean("enabled", false)
         set(v) = sp.edit().putBoolean("enabled", v).apply()
@@ -134,13 +142,21 @@ object Phrases {
 }
 
 /** Связь с мозгом Каспера на телефоне-сервере. */
-class Api(private val base: String, private val key: String) {
+class Api(private val primary: String, private val key: String, private val backup: String = "") {
     class AuthError : Exception("auth")
 
+    /** Адрес, через который сейчас идёт связь (основной или резервный). */
+    val base: String get() = if (useBackup && backup.isNotBlank()) backup else primary
+
     companion object {
+        /** Пока основной сервер не отвечает — работаем через резервный (раз в минуту пробуем основной). */
+        @Volatile var useBackup = false
+        @Volatile var nextPrimaryTry = 0L
+        @Volatile var lastSwitch = ""
+
         fun fromPrefs(ctx: Context): Api? {
             val p = Prefs(ctx)
-            return if (p.base.isBlank() || p.key.isBlank()) null else Api(p.base, p.key)
+            return if (p.base.isBlank() || p.key.isBlank()) null else Api(p.base, p.key, p.backup)
         }
 
         /** «http://100.x.x.x:8765/?k=КЛЮЧ» → (адрес, ключ) */
@@ -166,6 +182,14 @@ class Api(private val base: String, private val key: String) {
 
     fun health(): JSONObject = request("GET", "/api/health", null)
 
+    /** Новые сообщения из уведомлений мессенджеров. */
+    fun msgAdd(device: String, items: JSONArray): JSONObject =
+        request("POST", "/api/msg/add", JSONObject().put("device", device).put("items", items))
+
+    /** Включить/выключить хранение сообщений на сервере. */
+    fun msgSettings(on: Boolean): JSONObject =
+        request("POST", "/api/msg/settings", JSONObject().put("on", on))
+
     /** Последняя сборка, которую раздаёт сервер (он сам берёт её с GitHub). */
     fun appInfo(kind: String): JSONObject = request("GET", "/api/app/info?kind=$kind", null)
 
@@ -180,6 +204,29 @@ class Api(private val base: String, private val key: String) {
             .optJSONArray("items") ?: JSONArray()
 
     private fun request(method: String, path: String, body: JSONObject?): JSONObject {
+        val now = System.currentTimeMillis()
+        val order = if (useBackup && backup.isNotBlank() && now < nextPrimaryTry) listOf(backup) else listOf(primary, backup)
+        var err: Exception? = null
+        for (b in order) {
+            if (b.isBlank()) continue
+            try {
+                val r = requestTo(b, method, path, body)
+                if (b == primary && useBackup) { useBackup = false; lastSwitch = "primary" }
+                if (b == backup) {
+                    if (!useBackup) { useBackup = true; lastSwitch = "backup" }
+                    if (order.size > 1) nextPrimaryTry = now + 60_000
+                }
+                return r
+            } catch (e: AuthError) {
+                throw e
+            } catch (e: IOException) {
+                err = e
+            }
+        }
+        throw err ?: IOException("нет адреса сервера")
+    }
+
+    private fun requestTo(base: String, method: String, path: String, body: JSONObject?): JSONObject {
         val c = URL(base + path).openConnection() as HttpURLConnection
         try {
             c.requestMethod = method
@@ -264,6 +311,9 @@ object ModelInstaller {
 object Notifs {
     const val CH_LISTEN = "kasper_listen"
     const val CH_ALERT = "kasper_alert"
+    const val CH_WATCH = "kasper_watch"
+    const val KEY_REPLY = "kasper_reply"
+    private const val WATCH_ID = 77
     private var alertId = 100
 
     fun channels(ctx: Context) {
@@ -273,6 +323,36 @@ object Notifs {
             NotificationChannel(CH_LISTEN, "Каспер слушает", NotificationManager.IMPORTANCE_LOW))
         nm.createNotificationChannel(
             NotificationChannel(CH_ALERT, "Напоминания Каспера", NotificationManager.IMPORTANCE_HIGH))
+        nm.createNotificationChannel(
+            NotificationChannel(CH_WATCH, "Ответы Каспера (для часов)", NotificationManager.IMPORTANCE_HIGH))
+    }
+
+    /** Кнопка «Сказать Касперу» с вводом текста или голоса — работает и на часах. */
+    fun replyAction(ctx: Context): NotificationCompat.Action {
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+            (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
+        val pi = PendingIntent.getService(ctx, 7,
+            Intent(ctx, KasperService::class.java).setAction(KasperService.ACTION_REPLY), flags)
+        val ri = androidx.core.app.RemoteInput.Builder(KEY_REPLY).setLabel("Скажи Касперу").build()
+        return NotificationCompat.Action.Builder(android.R.drawable.ic_btn_speak_now, "Сказать", pi)
+            .addRemoteInput(ri)
+            .setAllowGeneratedReplies(false)
+            .build()
+    }
+
+    /** Ответ Каспера на команду с часов: заметное уведомление с кнопкой «Сказать» для следующей команды. */
+    fun watchReply(ctx: Context, q: String, a: String) {
+        channels(ctx)
+        val n = NotificationCompat.Builder(ctx, CH_WATCH)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentTitle("Каспер")
+            .setContentText(a)
+            .setStyle(NotificationCompat.BigTextStyle().bigText("Ты: $q\n$a"))
+            .setAutoCancel(true)
+            .setContentIntent(openApp(ctx))
+            .addAction(replyAction(ctx))
+            .build()
+        try { NotificationManagerCompat.from(ctx).notify(WATCH_ID, n) } catch (e: SecurityException) {}
     }
 
     fun openApp(ctx: Context): PendingIntent = PendingIntent.getActivity(
@@ -297,4 +377,16 @@ object Notifs {
 
     fun needTap(ctx: Context) =
         alert(ctx, "Каспер выключен", "Нажми, чтобы снова включить Каспера.")
+}
+
+/** Есть ли у телефона интернет (а не только связь с сервером). */
+object Net {
+    fun internetOk(): Boolean = try {
+        val c = URL("https://www.google.com/generate_204").openConnection() as HttpURLConnection
+        c.connectTimeout = 6000
+        c.readTimeout = 6000
+        val ok = c.responseCode in 200..399
+        c.disconnect()
+        ok
+    } catch (e: Exception) { false }
 }

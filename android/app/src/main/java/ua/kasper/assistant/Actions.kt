@@ -181,6 +181,35 @@ object PhoneActions {
     }
 
     /** true — открыли сразу; false — показали уведомление «нажми, чтобы открыть». */
+    /** Открыть ссылку: сначала в приложении (например, навигация Google Maps), иначе в браузере. */
+    fun openUrl(ctx: Context, appUrl: String, url: String, pkg: String): Boolean {
+        val tries = mutableListOf<Intent>()
+        if (appUrl.isNotEmpty()) {
+            val i = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(appUrl))
+            if (pkg.isNotEmpty()) i.setPackage(pkg)
+            tries.add(i)
+        }
+        if (url.isNotEmpty()) tries.add(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)))
+        for (i in tries) {
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (i.resolveActivity(ctx.packageManager) == null && i.`package` != null) continue
+            if (Build.VERSION.SDK_INT < 23 || Settings.canDrawOverlays(ctx) || KasperA11y.instance != null) {
+                try { ctx.startActivity(i); return true } catch (e: Exception) { continue }
+            }
+            val pi = PendingIntent.getActivity(ctx, 51, i, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+            Notifs.channels(ctx)
+            val n = NotificationCompat.Builder(ctx, Notifs.CH_ALERT)
+                .setSmallIcon(android.R.drawable.ic_dialog_map)
+                .setContentTitle("Открыть карту")
+                .setContentText("Нажми, чтобы открыть")
+                .setContentIntent(pi).setAutoCancel(true)
+                .setPriority(NotificationCompat.PRIORITY_HIGH).build()
+            try { NotificationManagerCompat.from(ctx).notify(51, n) } catch (e: SecurityException) {}
+            return false
+        }
+        return false
+    }
+
     fun openApp(ctx: Context, app: App): Boolean {
         val launch = ctx.packageManager.getLaunchIntentForPackage(app.pkg) ?: return false
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

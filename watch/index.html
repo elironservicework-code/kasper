@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, user-scalable=no">
+<title>Каспер</title>
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<!-- Главный экран -->
+<div id="main" class="page">
+  <div id="status">Каспер</div>
+  <button id="talk" class="big">🎤<br><span>Сказать</span></button>
+  <input id="say" type="text" placeholder="Скажи или напиши" autocomplete="off">
+  <div id="answer"></div>
+  <div id="quick"></div>
+  <button id="opts" class="small">Настройки</button>
+</div>
+
+<!-- Настройки и подключение -->
+<div id="setup" class="page hidden">
+  <div class="title">Подключение</div>
+  <input id="addr" type="text" placeholder="100.111.174.53">
+  <button id="pair" class="small">Подключить</button>
+  <div id="code"></div>
+  <div class="hint">Открой страницу Каспера на телефоне → «Подключить устройство» → введи код с часов.</div>
+  <label class="row"><input id="speak" type="checkbox"> Читать ответы вслух</label>
+  <button id="back" class="small">Назад</button>
+</div>
+<script src="js/main.js"></script>
+</body>
+</html>

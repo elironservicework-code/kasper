@@ -767,6 +767,8 @@ def server_action_plan(a, remote=False):
         return Plan("open", "", lambda: volume(a["cmd"], a.get("value")))
     if t == "brightness":
         return Plan("open", "", lambda: brightness(a.get("cmd", "set"), a.get("value")))
+    if t == "url" and a.get("url"):
+        return Plan("open", "", lambda: open_url(a["url"]))
     if t == "open":
         found = find_program(a.get("name", ""))
         if not found:

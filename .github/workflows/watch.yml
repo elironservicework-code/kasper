@@ -1,0 +1,43 @@
+name: Watch app
+
+on:
+  push:
+    branches: [main]
+    paths: ['watch/**', '.github/workflows/watch.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: watch
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check
+        run: |
+          python3 -c "import xml.dom.minidom as m; m.parse('watch/config.xml')"
+          node --check watch/js/main.js
+
+      - name: Zip project
+        run: |
+          mkdir -p out/KasperWatch
+          cp -r watch/* out/KasperWatch/
+          base64 -d watch/icon.png.b64 > out/KasperWatch/icon.png
+          rm out/KasperWatch/icon.png.b64
+          cd out && zip -r ../Kasper-Watch.zip KasperWatch
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: watch-latest
+          name: Каспер для часов Samsung Gear (Tizen)
+          make_latest: false
+          files: Kasper-Watch.zip
+          body: |
+            Проект для Tizen Studio: https://github.com/${{ github.repository }}/releases/download/watch-latest/Kasper-Watch.zip
+            Сборка №${{ github.run_number }}

@@ -41,9 +41,43 @@ CATS = {
             r"повестк\w*|повістк\w*|бус\w*|бусик\w*|мобил\w*|мобіл\w*|вручают|вручають|пакуют|пакують|ловят|ловлять|"
             r"блокпост\w*|облав\w*|рейд\w*|патруль тцк"),
     "police": ("полиция",
-               r"полиц\w*|поліц\w*|копы|копи|мент\w*|мусор\w*|синие|сині|синих|патрул\w*|экипаж\w*|екіпаж\w*|"
+               r"полиц\w*|поліц\w*|копы|копи|мент\w*|мусора|мусоров|мусорам|синие|сині|синих|синим|синими|патрул\w*|экипаж\w*|екіпаж\w*|"
                r"мигалк\w*|проверк\w* документ\w*|перевірк\w* документ\w*|пп\b|гаи|даі"),
 }
+# Смайлы, которыми в группах обозначают полицию и ТЦК
+EMO = {
+    "police": "🍆🔵💙🟦🚓🚔👮🫐",
+    "tcc": "🟢💚🟩🫒🐸🪖🥒🌲",
+}
+# Слова, которыми называют и тех, и других (в вопросе и в сообщениях) — значит «обе категории»
+BOTH = r"пид[ао]р\w*|підор\w*|пидарас\w*|пидорас\w*|оборотн\w*"
+# «Погода» = обстановка. Значения по умолчанию, можно поменять в config: weather_codes
+WEATHER = [
+    ("calm",   "☀🌞🌝😎", r"\b(?:солнц\w*|сонц\w*|солнечн\w*|сонячн\w*|ясно|ясн\w+ погод\w*)\b"),
+    ("cloudy", "🌤⛅🌥☁🌫", r"\b(?:облачн\w*|хмарн\w*|пасмурн\w*|туман\w*)\b"),
+    ("rain",   "🌧🌦☔💧🌂", r"\b(?:дожд\w*|дощ\w*|ливен\w*|злива\w*|мокро)\b"),
+    ("storm",  "⛈🌩⚡🌪🌀", r"\b(?:гроз\w*|бур\w*|шторм\w*|ураган\w*|молни\w*|блискавк\w*)\b"),
+]
+WEATHER_SAY = {"calm": "солнце — чисто", "cloudy": "облачно — неспокойно, недавно видели",
+               "rain": "дождь — стоят, проверяют", "storm": "гроза — активно ловят, облава"}
+DEFAULT_GROUPS = ["Житомир повестки"]
+
+
+def weather_of(text):
+    for key, emo, rx in WEATHER:
+        if any(e in text for e in emo) or re.search(rx, text.lower()):
+            return key
+    return None
+
+
+def kinds_of(text):
+    tl = text.lower()
+    k = [c for c in ("tcc", "police") if re.search(CATS[c][1], tl) or any(e in text for e in EMO[c])]
+    if not k and re.search(BOTH, tl):
+        k = ["tcc", "police"]
+    return k
+
+
 CLEAR = r"\b(?:чисто|чист|уехал\w*|поехал\w*|поїхал\w*|уехали|поехали|поїхали|нет\s+никого|нема\w*|немає|пусто|ушли|пішли|снялись)\b"
 
 _db = None
@@ -238,16 +272,14 @@ def situation(cfg, t, llm=None, tg=None):
     """«Где видели ТЦК / полицию?» — по группам обстановки за последние часы."""
     hours = _hours(t, float(cfg.get("watch_hours") or 3))
     cats = []
-    if re.search(CATS["tcc"][1], t) or re.search(r"\bвоен|\bвійськ|\bповест", t):
-        cats.append("tcc")
-    if re.search(CATS["police"][1], t):
-        cats.append("police")
+    if not re.search(BOTH, t):
+        if re.search(CATS["tcc"][1], t) or re.search(r"\bвоен|\bвійськ|\bповест", t):
+            cats.append("tcc")
+        if re.search(CATS["police"][1], t):
+            cats.append("police")
     if not cats:
         cats = ["tcc", "police"]
-    groups = [g for g in (cfg.get("watch_groups") or []) if g]
-    if not groups:
-        return ("Сначала скажите, какие группы смотреть. Например: «следи за группой Житомир повестки». "
-                "Группа должна быть в вашем Телеграме.")
+    groups = [g for g in (cfg.get("watch_groups") or []) if g] or DEFAULT_GROUPS
     rows = []
     for g in groups:
         if tg is not None:
@@ -268,9 +300,13 @@ def situation(cfg, t, llm=None, tg=None):
     for r in sorted(rows, key=lambda r: r[1]):
         text = r[5]
         tl = text.lower()
-        kinds = [c for c in cats if re.search(CATS[c][1], tl)]
-        if kinds or re.search(CLEAR, tl):
-            hits.append((r[1], kinds, text.strip()))
+        all_kinds = kinds_of(text)
+        kinds = [c for c in all_kinds if c in cats]
+        w = weather_of(text)
+        # берём: про нужную категорию; «погоду» и «чисто» без категории (это общая обстановка)
+        if kinds or ((w or re.search(CLEAR, tl)) and not all_kinds):
+            tag = f" [{WEATHER_SAY[w]}]" if w else ""
+            hits.append((r[1], kinds, text.strip() + tag))
     if not hits:
         names = " и ".join(CATS[c][0] for c in cats)
         return f"За последние {fmt_h(hours)} в группах не писали про {names.lower()}. Последнее сообщение — {ago(rows[0][1])}."
@@ -279,6 +315,10 @@ def situation(cfg, t, llm=None, tg=None):
     if llm is not None and llm.available(cfg):
         names = ", ".join(CATS[c][0] for c in cats)
         prompt = ("Ниже сообщения из городского чата за последние часы, по времени. "
+                  "Обозначения в чате: синие смайлы и 🍆 — полиция; зелёные смайлы — ТЦК и военные; "
+                  "погода — уровень опасности: солнце — чисто, облачно — неспокойно, дождь — стоят и проверяют, "
+                  "гроза — активно ловят (в квадратных скобках уже расшифровано). Грубые прозвища тоже означают "
+                  "полицию или ТЦК; в ответе называй их только «полиция» и «ТЦК», без грубых слов. "
                   f"Составь короткую сводку для озвучки: где и когда видели ({names}). "
                   "Сгруппируй по районам и улицам, у каждого места укажи, сколько минут назад было последнее сообщение. "
                   "Если позже написали, что там уже чисто или уехали, так и скажи. Не выдумывай ничего, чего нет "
@@ -325,13 +365,18 @@ def handle(brain, t, raw, device, cfg):
         return R("Хорошо, больше не слежу за этой группой.", "msg_watch_del")
 
     # обстановка
-    if re.search(r"\b(?:обстановк\w*|ситуаци\w*|положени\w*)\b", t) and re.search(
-            r"\b(?:какая|как|что|скажи|расскажи|по|сориентируй|какое)\b", t) or \
-            re.search(r"\b(?:где|в каких районах|в каком районе|на каких улицах|куда)\b.*\b(?:видели|стоят|стоит|были|ездят|"
+    # в вопросе — только явные слова (чтобы «где купить зелень» или «вынести мусор» не путались)
+    who_rx = (r"тцк|ттк|военкомат\w*|военн\w+|військов\w+|полиц\w*|поліц\w*|мент\w*|мусора|мусоров|мусорам|копы|"
+              r"син(?:ие|их|им|ими)|сині|зел[её]н(?:ые|ых|ым|ыми)|зелені|" + BOTH)
+    if re.search(r"\b(?:обстановк\w*|ситуаци\w*|положени\w*|погод\w* по (?:тцк|ментам|полиции))\b", t) and re.search(
+            r"\b(?:какая|как|что|скажи|расскажи|по|сориентируй|какое|в городе|по городу)\b", t) or \
+            re.search(r"\b(?:где|в каких районах|в каком районе|на каких улицах|куда|есть ли|были ли|видели ли|"
+                      r"стоят ли|много ли|что по|как там с|как с)\b.*\b(?:видели|стоят|стоит|были|ездят|"
                       r"катаются|ходят|ловят|пакуют|замечены|заметили|встали|работают|раздают|вручают|"
-                      r"тцк|полиц\w*|военн\w*)", t):
-        if re.search(r"\b(?:где|районах|районе|улицах|куда|обстановк|положени|ситуаци)", t):
-            return R(situation(cfg, t, brain.llm, tg), "msg_situation", raw=True)
+                      r"" + who_rx + r")", t) or \
+            re.search(r"^(?:что|как)\s+(?:там\s+)?(?:по|с)\s+(?:" + who_rx + r")", t) or \
+            re.search(r"\b(?:спокойно|чисто)\b.*\b(?:в городе|на улиц\w*|в районе)\b", t):
+        return R(situation(cfg, t, brain.llm, tg), "msg_situation", raw=True)
 
     if not (enabled(cfg) or (tg and tg.ready())):
         if re.search(r"\b(?:сообщени\w*|написал\w*|пишут|ответь|прочитай|чат\w*|групп\w*)\b", t) and \

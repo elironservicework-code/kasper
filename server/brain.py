@@ -11,6 +11,12 @@ import skills
 import crm
 import devices
 import learn
+import kb
+import obd
+import shop
+import msgs
+import urllib.parse
+import config as kcfg
 import lang_uk
 from rutext import normalize, parse_reminder, say_time, say_when, short_speech
 
@@ -41,6 +47,7 @@ def R(say, intent, expect_reply=False, action=None, **extra):
 
 
 class Brain:
+    R = staticmethod(R)
     def __init__(self, store, get_cfg):
         self.store = store
         self.get_cfg = get_cfg
@@ -53,6 +60,8 @@ class Brain:
         self.crm_ro = crm.RoApp(get_cfg)
         self.crm_fs = crm.FriendsService(get_cfg)
         self.last_order = {}     # device -> (система, последний найденный заказ)
+        self.tg = None           # подключение к Телеграму (tg.TG), если пользователь вошёл
+        self.push = lambda d, a: None
 
     # ------------------------------------------------------------
     def handle(self, text, device="unknown", lang="ru"):
@@ -85,8 +94,9 @@ class Brain:
                 log.info("learned %r -> %r", t, cmd)
                 return self._run_steps(learn.split(cmd), device, lang, "")
 
-        for fn in (self._names, self._learn, self._memory, self._small, self._time, self._wake_pc, self._crm, self._device, self._reminders,
-                   self._notes, self._weather, self._skills, self._open, self._search):
+        for fn in (self._names, self._learn, self._nav, self._msgs, self._shop, self._memory, self._small, self._time, self._wake_pc, self._crm,
+                   self._device, self._reminders, self._notes, self._weather, self._skills, self._kb, self._open,
+                   self._search, self._kb_auto):
             res = fn(t, text, device, cfg)
             if res:
                 log.info("intent=%s device=%s", res["intent"], device)
@@ -165,6 +175,8 @@ class Brain:
             data["comment"] = raw.strip(" .,!?")
             self._ask_more(device, "crm_confirm", data)
             return R(self._crm_sys(data["sys"]).status_question(data), "crm_confirm", expect_reply=True)
+        if kind == "msg_reply_confirm":
+            return msgs.confirm_reply(self, data, t in YES, device)
         if kind == "confirm_delete_note":
             if t in YES:
                 self.store.delete_note(data[0])
@@ -652,6 +664,152 @@ class Brain:
                "restart": "Перезагружаю компьютер через минуту.", "sleep": "Усыпляю компьютер.",
                "cancel_shutdown": "Отменяю выключение компьютера."}.get(cmd, "Готово.")
         return R(say, f"pc_remote_{cmd}")
+
+    # ---------------- базы знаний: рецепты, лекарства, свои документы ----------------
+    def _llm_fn(self, cfg):
+        if not self.llm.available(cfg):
+            return None
+        return lambda p: self.llm.ask(cfg, [], p, lang=self.lang)
+
+    def _kb(self, t, raw, device, cfg):
+        llm = self._llm_fn(cfg)
+        code = obd.find_code(raw)
+        if code and (re.search(r"ошибк|код|чек|check|obd|машин|авто|расшифр|помилк|значит", t) or
+                     re.fullmatch(r"[pbcu]\d{4}", t.replace(" ", ""))):
+            return R(obd.explain(code), "obd")
+        if re.search(r"резист|конденс|кондер", t):
+            ans = kb.resistor_colors(t) or kb.smd_code(t)
+            if ans:
+                return R(ans, "component_code")
+        b = kb.base_named(t)
+        if b or re.search(r"\b(в базе|по базе|в базах|в моих документах|в документах|в моих файлах|у базі)\b", t):
+            try:
+                ans = kb.docs_answer(t, llm, base=b, strict=True)
+            except services.LLMBusy:
+                ans = None
+            return R(ans or "В базах ничего не нашёл. Загрузить файлы можно на странице Каспера, раздел «Базы».",
+                     "kb_docs", raw=bool(ans))
+        lb = kb.list_by(t) if not kb.find_recipe(t) and re.search(r"рецепт|блюд|салат|суп|десерт|выпечк|завтрак|напит|заготов|гарнир|каш|соус|закуск|кухн", t) else None
+        if lb:
+            tag, names = lb
+            if len(names) > 25:
+                return R(f"В моей базе {len(names)} рецептов. Например: " + ", ".join(names[:20]) +
+                         ". Спроси «какие супы ты знаешь» или «какие салаты».", "kb_list")
+            return R(f"Знаю {len(names)}: " + ", ".join(names) + ".", "kb_list")
+        m = kb.RX_FROM.search(t)
+        if m:
+            names = kb.recipes_from(m.group(3) or m.group(4) or "")
+            if names:
+                return R("Из этого можно приготовить: " + ", ".join(names) + ". Спроси, например: «рецепт " +
+                         names[0].lower() + "».", "kb_recipe_from")
+        if kb.RX_RECIPE_Q.search(t) or kb.RX_ING.search(t):
+            r = kb.find_recipe(t)
+            if r:
+                try:
+                    return R(kb.recipe_answer(r, t, llm), "kb_recipe")
+                except services.LLMBusy:
+                    return R(kb.recipe_answer(r, t, None), "kb_recipe")
+            if llm and re.search(r"рецепт|ингредиент|как приготовить|пропорци|інгредієнт|як приготувати", t):
+                try:
+                    ans = llm(f"Вопрос: {raw}\nОтветь коротко для озвучки: ингредиенты с количеством и кратко шаги. "
+                              "Без markdown.")
+                    return R("В моей базе такого рецепта нет, по общим знаниям: " + ans.strip(), "kb_recipe_llm",
+                             raw=True)
+                except services.LLMBusy:
+                    pass
+        if kb.RX_MED.search(t) and (kb.find_drug(t) or re.search(r"препарат|лекарств|таблетк|ліки|ліків", t)):
+            if not llm:
+                return R("Чтобы рассказать про лекарство, нужен умный режим: инструкции на английском, "
+                         "я их пересказываю. Добавь ключ ИИ в настройках Каспера.", "kb_med_nollm")
+            try:
+                ans = kb.med_answer(t, llm)
+            except services.LLMBusy:
+                return R(BUSY_QUOTA, "kb_med_busy")
+            if ans:
+                return R(ans, "kb_med", raw=True)
+        return None
+
+    def _kb_auto(self, t, raw, device, cfg):
+        """Вопрос без явной команды: если он хорошо совпал со своими базами — отвечаем по ним."""
+        try:
+            ans = kb.docs_answer(t, self._llm_fn(cfg), strict=False)
+        except services.LLMBusy:
+            return None
+        return R(ans, "kb_auto", raw=True) if ans else None
+
+    # ---------------- карты и маршруты (Google Maps) ----------------
+    def _nav(self, t, raw, device, cfg):
+        m = re.match(r"^(?:запомни|сохрани|запиши)?\s*(?:мой\s+)?адрес\s+(дома|работы|офиса|дачи|мамы|родителей)"
+                     r"\s+(?:это\s+)?(.+)$", t)
+        if m:
+            key = {"дома": "дом", "работы": "работа", "офиса": "работа", "дачи": "дача"}.get(m.group(1), m.group(1))
+            addr = m.group(2).strip()
+            c = dict(kcfg.get())
+            places = dict(c.get("places") or {})
+            places[key] = addr
+            c["places"] = places
+            kcfg.save(c)
+            return R(f"Запомнил адрес «{key}»: {addr}.", "nav_place")
+        m = re.match(r"^(?:проложи|построй|сделай)?\s*(?:маршрут|дорогу|путь)\s+(?:до|к|ко|в|на)\s+(.+)$", t) or \
+            re.match(r"^(?:как (?:доехать|добраться|дойти|проехать)|навигатор|веди|поехали|отвези меня|едем)"
+                     r"\s+(?:до|к|ко|в|на)?\s*(.+)$", t)
+        if m:
+            mode = "driving"
+            if re.search(r"\b(пешком|дойти)\b", t):
+                mode = "walking"
+            elif re.search(r"\b(на транспорте|на автобусе|на метро|общественн\w*)", t):
+                mode = "transit"
+            dest = re.sub(r"\b(пешком|на машине|на транспорте|на автобусе|на метро|общественным транспортом)\b", "",
+                          m.group(1)).strip()
+            dest = self._place(dest, cfg)
+            if not dest:
+                return None
+            q = urllib.parse.quote(dest)
+            mm = {"driving": "d", "walking": "w", "transit": "r"}[mode]
+            a = {"type": "url", "url": f"https://www.google.com/maps/dir/?api=1&destination={q}&travelmode={mode}",
+                 "app_url": f"google.navigation:q={q}&mode={mm}" if mode != "transit" else "",
+                 "pkg": "com.google.android.apps.maps"}
+            return self._url_reply(f"Прокладываю маршрут: {dest}.", a, device, "nav_route")
+        m = re.match(r"^(?:покажи на карте|найди на карте|покажи где|где находится|где находятся)\s+(.+)$", t) or \
+            re.match(r"^(?:где )?(ближайш\w* .+)$", t)
+        if m:
+            dest = self._place(m.group(1).strip(), cfg)
+            q = urllib.parse.quote(dest)
+            a = {"type": "url", "url": f"https://www.google.com/maps/search/?api=1&query={q}",
+                 "app_url": f"geo:0,0?q={q}", "pkg": "com.google.android.apps.maps"}
+            return self._url_reply(f"Показываю на карте: {dest}.", a, device, "nav_map")
+        return None
+
+    def _msgs(self, t, raw, device, cfg):
+        try:
+            return msgs.handle(self, t, raw, device, cfg)
+        except Exception as e:
+            log.warning("msgs: %s", e)
+            return None
+
+    def _shop(self, t, raw, device, cfg):
+        res = shop.handle(t, device)
+        if not res:
+            return None
+        say, url, intent = res
+        if not url:
+            return R(say, intent, expect_reply=True)
+        if device.startswith("phone") or device.startswith("pc"):
+            return R(say, intent, action={"type": "url", "url": url})
+        return R(say.replace(" Выбирайте.", "") + " Открыть сайт могу на телефоне или компьютере — скажите это там.",
+                 intent)
+
+    def _place(self, dest, cfg):
+        places = cfg.get("places") or {}
+        d = dest.strip(" .,!?")
+        alias = {"дом": "дом", "домой": "дом", "дома": "дом", "работа": "работа", "работу": "работа",
+                 "работе": "работа", "офис": "работа", "дача": "дача", "дачу": "дача"}
+        return places.get(alias.get(d, d), d)
+
+    def _url_reply(self, say, a, device, intent):
+        if device.startswith("phone") or device.startswith("pc"):
+            return R(say, intent, action=a)
+        return R(say + " Открыть карту могу на телефоне или компьютере.", intent)
 
     def _open(self, t, raw, device, cfg):
         res = skills.open_command(t, device)

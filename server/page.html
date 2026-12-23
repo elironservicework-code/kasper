@@ -41,6 +41,12 @@
 <div id="log"></div>
 <h2 style="font-size:18px;margin-top:28px">Настройки</h2>
 <p class="sub" id="ver">Версия сервера: …</p>
+<p class="sub" id="srvst"></p>
+<details><summary class="sub">Резервный сервер</summary>
+<p class="sub">Открой эту страницу на втором телефоне-сервере (с установленным Каспером), впиши адрес основного сервера и нажми «Сделать резервным». Потом на основном сервере подтверди код в «Подключить устройство».</p>
+<div class="row"><input id="primaddr" placeholder="Адрес основного сервера, например 100.111.174.53"><button id="mkbackup">Сделать резервным</button></div>
+<div class="quick"><button id="stopbackup">Перестать быть резервным</button></div>
+</details>
 <div class="quick"><button id="srvupd">Обновить сервер</button></div>
 <p class="sub"><a href="/app">Скачать Каспера для телефона и компьютера</a></p>
 <p class="sub">Ключ бесплатного ИИ (Gemini) — для свободного разговора.</p>
@@ -56,6 +62,33 @@
 <div class="row"><input id="fse" placeholder="Email сотрудника" autocomplete="off"></div>
 <div class="row"><input id="fsp" type="password" placeholder="Пароль сотрудника" autocomplete="new-password"><button id="fss">Сохранить</button></div>
 <div class="quick"><button id="fstest">Проверить Friends Service</button></div>
+<h2 style="font-size:18px;margin-top:28px">Сообщения (Telegram, Viber, Work.ua…)</h2>
+<p class="sub" id="msgst">…</p>
+<p class="sub">Каспер читает только новые сообщения, которые телефон пересылает из уведомлений (включается в приложении Каспер кнопкой «Читать сообщения»). Хранит их на этом сервере недолго и сам удаляет.</p>
+<div class="row"><label class="sub"><input type="checkbox" id="msgon"> Разрешаю Касперу сохранять и читать мои сообщения</label></div>
+<div class="row"><input id="msgkeep" inputmode="numeric" placeholder="Сколько часов хранить (по умолчанию 72)"><button id="msgsave">Сохранить</button></div>
+<div class="row"><input id="wgroups" placeholder="Группы для обстановки через запятую, например: Житомир повестки"><button id="wgsave">Сохранить</button></div>
+<div class="row"><button id="msgwipe">Удалить все сохранённые сообщения</button></div>
+<details><summary class="sub">Подключить свой Телеграм (для групп без звука)</summary>
+<p class="sub">Из групп с выключенным звуком уведомлений нет. Чтобы Каспер всё равно их читал, подключите Телеграм напрямую. Всё вводится только здесь, не в чат и не голосом.</p>
+<p class="sub">1) Откройте my.telegram.org → войдите по своему номеру → «API development tools» → создайте приложение (название любое) → скопируйте api_id и api_hash сюда.</p>
+<div class="row"><input id="tgid" inputmode="numeric" placeholder="api_id (цифры)" autocomplete="off"></div>
+<div class="row"><input id="tghash" type="password" placeholder="api_hash" autocomplete="off"><button id="tgkeys">Сохранить</button></div>
+<p class="sub">2) Номер телефона Телеграма → «Получить код». Код придёт в сам Телеграм.</p>
+<div class="row"><input id="tgphone" placeholder="+380…" autocomplete="off"><button id="tgcode">Получить код</button></div>
+<div class="row"><input id="tgc" inputmode="numeric" placeholder="Код из Телеграма" autocomplete="one-time-code"><button id="tglogin">Войти</button></div>
+<div class="row" id="tgpwrow" style="display:none"><input id="tgpw" type="password" placeholder="Облачный пароль Телеграма" autocomplete="current-password"><button id="tgpwb">Войти</button></div>
+<div class="row"><button id="tgout">Отключить Телеграм</button></div>
+<p class="sub">⚠️ Подключённый Телеграм даёт серверу доступ к вашим чатам. Отключить можно в любой момент кнопкой выше или в Телеграме: Настройки → Устройства.</p>
+</details>
+<h2 style="font-size:18px;margin-top:28px">Базы знаний</h2>
+<p class="sub" id="kbinfo">Загрузи файлы (txt, csv, docx, xlsx, pdf, html) — Каспер будет отвечать по ним. Спрашивай: «в базе Медицина: …» или просто задай вопрос.</p>
+<div class="row"><input id="kbname" placeholder="Название базы, например Медицина"></div>
+<div class="row"><input id="kbfiles" type="file" multiple><button id="kbup">Загрузить</button></div>
+<div id="kblist" class="sub"></div>
+<p class="sub">Телевизор (Android TV): адрес в Tailscale, например 100.101.102.103.</p>
+<div class="row"><input id="tva" placeholder="Адрес телевизора"><button id="tvs">Сохранить</button></div>
+<div class="quick"><button id="tvtest">Проверить телевизор</button></div>
 <p class="sub">Город для погоды по умолчанию.</p>
 <div class="row"><input id="city" placeholder="Например: Киев"><button id="cs">Сохранить</button></div>
 <script>
@@ -156,6 +189,61 @@
       add('Данные Friends Service сохранены ✅ Нажми «Проверить Friends Service».', 'k');
     }).catch(function () { add('Не удалось сохранить.', 'err'); });
   };
+  function kbList() {
+    api('/api/kb/list').then(function (j) {
+      var box = document.getElementById('kblist');
+      box.innerHTML = '';
+      var p = document.createElement('div');
+      p.textContent = 'Встроенные базы: рецепты (' + j.recipes + ' блюд), ' + (j.builtin || []).join(', ') +
+        ', коды ошибок авто (' + (j.obd || 0) + '). Лекарства — официальные инструкции, ищутся по запросу.';
+      box.appendChild(p);
+      j.bases.forEach(function (b) {
+        var d = document.createElement('div');
+        d.style.marginTop = '8px';
+        d.textContent = '📚 ' + b.name + ': ' + b.docs.join(', ') + ' ';
+        var x = document.createElement('button');
+        x.textContent = 'Удалить базу';
+        x.onclick = function () {
+          if (!confirm('Удалить базу «' + b.name + '» со всеми файлами?')) return;
+          post('/api/kb/delete', {base: b.name}).then(kbList);
+        };
+        d.appendChild(x);
+        box.appendChild(d);
+      });
+    }).catch(function () {});
+  }
+  kbList();
+  document.getElementById('kbup').onclick = function () {
+    var files = document.getElementById('kbfiles').files;
+    var base = document.getElementById('kbname').value.trim() || 'Мои документы';
+    if (!files.length) { add('Выбери файлы.', 'err'); return; }
+    var i = 0;
+    (function next() {
+      if (i >= files.length) { kbList(); return; }
+      var f = files[i++];
+      add('Загружаю ' + f.name + '…', 'me');
+      api('/api/kb/upload?base=' + encodeURIComponent(base) + '&name=' + encodeURIComponent(f.name),
+          {method: 'POST', body: f}).then(function (j) {
+        if (j.ok) add('В базу «' + j.base + '» добавлен ' + j.doc + ' ✅ (' + j.chunks + ' фрагм.)', 'k');
+        else add(f.name + ': не получилось ❌ ' + j.error, 'err');
+        next();
+      }).catch(function () { add('Нет связи с сервером.', 'err'); next(); });
+    })();
+  };
+  document.getElementById('tvs').onclick = function () {
+    var v = document.getElementById('tva').value.trim();
+    if (!v) return;
+    post('/api/config', {tv_addr: v}).then(function () {
+      add('Адрес телевизора сохранён ✅ Нажми «Проверить телевизор».', 'k');
+    }).catch(function () { add('Не удалось сохранить.', 'err'); });
+  };
+  document.getElementById('tvtest').onclick = function () {
+    add('Подключаюсь к телевизору… (если на экране телевизора появится вопрос — нажми «Разрешить»)', 'me');
+    post('/api/tv_test', {}).then(function (j) {
+      if (j.ok) { add('Телевизор подключён ✅ ' + j.model + ', экран ' + j.screen + '. Браузер: ' + j.browser, 'k'); }
+      else { add('Телевизор не ответил ❌ ' + j.error, 'err'); }
+    }).catch(function () { add('Нет связи с сервером.', 'err'); });
+  };
   document.getElementById('fstest').onclick = function () {
     add('Проверяю Friends Service…', 'me');
     post('/api/fs_test', {}).then(function (j) {
@@ -181,6 +269,78 @@
     });
   }
   showVer().catch(function () {});
+  function showStatus() {
+    api('/api/status').then(function (j) {
+      var t = [];
+      t.push(j.role === 'backup' ? 'Это резервный сервер (основной: ' + j.primary_url + ', ' +
+        (j.sync_ok ? 'данные скопированы ' + new Date(j.sync_last * 1000).toLocaleTimeString() : 'основной сейчас не отвечает') + ')'
+        : 'Это основной сервер' + (j.backup_url ? ', резервный: ' + j.backup_url : ', резервного нет'));
+      if (j.battery !== null && j.battery !== undefined) t.push('заряд ' + j.battery + '% ' + (j.plugged ? '🔌 заряжается' : '🔋 от батареи'));
+      else if (!j.termux_api) t.push('заряд не виден — установи Termux:API');
+      t.push(j.internet ? 'интернет есть' : 'нет интернета');
+      document.getElementById('srvst').textContent = t.join(' · ');
+    }).catch(function () {});
+  }
+  showStatus();
+  function msgStatus() {
+    api('/api/msg/status').then(function (j) {
+      var t = j.tg || {};
+      document.getElementById('msgon').checked = !!j.on;
+      document.getElementById('wgroups').value = (j.watch_groups || []).join(', ');
+      document.getElementById('msgst').textContent = (j.on ? 'Чтение сообщений включено' : 'Чтение сообщений выключено') +
+        ', сохранено: ' + j.count + ', храню ' + j.keep_hours + ' ч. Телеграм: ' +
+        (!t.lib ? 'нужно нажать «Обновить сервер»' : t.authorized ? 'подключён (' + t.me + ')' : 'не подключён') + '.';
+      document.getElementById('tgpwrow').style.display = t.need_password ? '' : 'none';
+    }).catch(function () {});
+  }
+  function post(path, body) {
+    return api(path, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body || {})});
+  }
+  function tgRes(j) {
+    if (j.need_password) { document.getElementById('tgpwrow').style.display = ''; alertMsg('Введите облачный пароль Телеграма.'); }
+    else if (j.ok) alertMsg('Готово ✅'); else alertMsg('Не получилось: ' + (j.error || 'проверьте данные'));
+    msgStatus();
+  }
+  function alertMsg(m) { add(m, 'k'); }
+  document.getElementById('msgon').onchange = function () { post('/api/msg/settings', {on: this.checked}).then(msgStatus); };
+  document.getElementById('msgsave').onclick = function () {
+    post('/api/msg/settings', {keep_hours: parseInt(document.getElementById('msgkeep').value || '72', 10)}).then(msgStatus);
+  };
+  document.getElementById('wgsave').onclick = function () {
+    var g = document.getElementById('wgroups').value.split(',').map(function (x) { return x.trim(); }).filter(Boolean);
+    post('/api/msg/settings', {watch_groups: g}).then(msgStatus);
+  };
+  document.getElementById('msgwipe').onclick = function () {
+    if (confirm('Удалить все сохранённые сообщения с сервера?')) post('/api/msg/settings', {wipe: true}).then(msgStatus);
+  };
+  document.getElementById('tgkeys').onclick = function () {
+    post('/api/tg/keys', {api_id: document.getElementById('tgid').value, api_hash: document.getElementById('tghash').value}).then(tgRes);
+    document.getElementById('tghash').value = '';
+  };
+  document.getElementById('tgcode').onclick = function () { post('/api/tg/code', {phone: document.getElementById('tgphone').value}).then(tgRes); };
+  document.getElementById('tglogin').onclick = function () { post('/api/tg/login', {code: document.getElementById('tgc').value}).then(tgRes); };
+  document.getElementById('tgpwb').onclick = function () {
+    var pw = document.getElementById('tgpw'); post('/api/tg/login', {password: pw.value}).then(tgRes); pw.value = '';
+  };
+  document.getElementById('tgout').onclick = function () {
+    if (confirm('Отключить Телеграм от Каспера?')) post('/api/tg/logout').then(tgRes);
+  };
+  msgStatus();
+  document.getElementById('mkbackup').onclick = function () {
+    var a = document.getElementById('primaddr').value.trim();
+    if (!a) return;
+    add('Подключаюсь к основному серверу…', 'me');
+    post('/api/sync/become_backup', {primary: a}).then(function (j) {
+      if (!j.ok) { add('Не получилось ❌ ' + j.error, 'err'); return; }
+      add('Код: ' + j.code + '. Открой страницу основного сервера → «Подключить устройство» → введи этот код. ' +
+          'После подтверждения этот сервер станет резервным и скопирует данные.', 'k');
+      setTimeout(showStatus, 15000);
+    }).catch(function () { add('Нет связи с сервером.', 'err'); });
+  };
+  document.getElementById('stopbackup').onclick = function () {
+    if (!confirm('Этот сервер перестанет быть резервным?')) return;
+    post('/api/sync/stop_backup', {}).then(function () { add('Готово.', 'k'); showStatus(); });
+  };
   document.getElementById('srvupd').onclick = function () {
     add('Обновляю сервер… (до минуты)', 'me');
     post('/api/update', {}).then(function (j) {

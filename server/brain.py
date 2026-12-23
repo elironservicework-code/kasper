@@ -15,6 +15,8 @@ import kb
 import obd
 import shop
 import msgs
+import alerts
+import hours
 import urllib.parse
 import config as kcfg
 import lang_uk
@@ -94,7 +96,7 @@ class Brain:
                 log.info("learned %r -> %r", t, cmd)
                 return self._run_steps(learn.split(cmd), device, lang, "")
 
-        for fn in (self._names, self._learn, self._nav, self._msgs, self._shop, self._memory, self._small, self._time, self._wake_pc, self._crm,
+        for fn in (self._names, self._learn, self._nav, self._alerts, self._hours, self._msgs, self._shop, self._memory, self._small, self._time, self._wake_pc, self._crm,
                    self._device, self._reminders, self._notes, self._weather, self._skills, self._kb, self._open,
                    self._search, self._kb_auto):
             res = fn(t, text, device, cfg)
@@ -779,6 +781,16 @@ class Brain:
                  "app_url": f"geo:0,0?q={q}", "pkg": "com.google.android.apps.maps"}
             return self._url_reply(f"Показываю на карте: {dest}.", a, device, "nav_map")
         return None
+
+    def _alerts(self, t, raw, device, cfg):
+        try:
+            return alerts.handle(self, t, raw, device, cfg)
+        except Exception as e:
+            log.warning("alerts: %s", e)
+            return None
+
+    def _hours(self, t, raw, device, cfg):
+        return hours.handle(self, t, raw, device, cfg)
 
     def _msgs(self, t, raw, device, cfg):
         try:

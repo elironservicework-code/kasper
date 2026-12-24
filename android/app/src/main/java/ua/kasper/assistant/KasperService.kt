@@ -135,6 +135,7 @@ class KasperService : Service() {
     private val voices = HashMap<String, OfflineTts>()
     private val sids = HashMap<String, Int>()
     private var sysTts: TextToSpeech? = null
+    private var wakeRing: android.media.Ringtone? = null
     @Volatile private var speakSeq = 0
     private val queue = ArrayDeque<Pair<String, String>>()
 
@@ -807,11 +808,18 @@ class KasperService : Service() {
                     }
                 }
                 "wake" -> {
-                    // побудка с нарастанием: поднимаем громкость по этапу, текст «вставай» приходит отдельным say
+                    // побудка с нарастанием: громкость по этапу + сигнал будильника, текст «вставай» приходит отдельным say
                     val stage = a.optInt("stage", 1)
                     if (a.optBoolean("loud", true)) {
                         val vol = (40 + stage * 10).coerceAtMost(100)
                         try { PhoneActions.volume(this, "set", vol) } catch (e: Exception) {}
+                        try {
+                            wakeRing?.stop()
+                            val uri = android.media.RingtoneManager.getDefaultUri(android.media.RingtoneManager.TYPE_ALARM)
+                            wakeRing = android.media.RingtoneManager.getRingtone(applicationContext, uri)
+                            wakeRing?.play()
+                            main.postDelayed({ try { wakeRing?.stop() } catch (e: Exception) {} }, 15000)
+                        } catch (e: Exception) {}
                     }
                 }
             }

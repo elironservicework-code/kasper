@@ -17,6 +17,7 @@ import shop
 import msgs
 import alerts
 import hours
+import secretary
 import urllib.parse
 import config as kcfg
 import lang_uk
@@ -64,6 +65,8 @@ class Brain:
         self.last_order = {}     # device -> (система, последний найденный заказ)
         self.tg = None           # подключение к Телеграму (tg.TG), если пользователь вошёл
         self.push = lambda d, a: None
+        self.sec = secretary.SEC   # личный секретарь: задачи, разбор дня, побудка, даты
+        self.sec.bind(self)
 
     # ------------------------------------------------------------
     def handle(self, text, device="unknown", lang="ru"):
@@ -96,16 +99,59 @@ class Brain:
                 log.info("learned %r -> %r", t, cmd)
                 return self._run_steps(learn.split(cmd), device, lang, "")
 
-        for fn in (self._names, self._learn, self._nav, self._alerts, self._hours, self._msgs, self._shop, self._memory, self._small, self._time, self._wake_pc, self._crm,
+        for fn in (self._talk, self._secretary, self._names, self._learn, self._nav, self._alerts, self._hours, self._msgs, self._shop, self._memory, self._small, self._time, self._wake_pc, self._crm,
                    self._device, self._reminders, self._notes, self._weather, self._skills, self._kb, self._open,
                    self._search, self._kb_auto):
             res = fn(t, text, device, cfg)
             if res:
                 log.info("intent=%s device=%s", res["intent"], device)
+                self._remember(text, res)
                 return res
         res = self._chat(t, text, device, cfg)
         log.info("intent=%s device=%s", res["intent"], device)
         return res
+
+    # команды управления разговором: «стоп», «подробнее», «попроще», «смени тему»
+    _TALK_CONTENT = {"kb_docs", "kb_list", "component_code", "obd", "kb_recipe"}
+
+    def _remember(self, raw, res):
+        """Запоминаем содержательные ответы в общий разговор, чтобы «а подробнее?» продолжало тему."""
+        try:
+            if not res:
+                return
+            intent = res.get("intent", "")
+            if intent == "chat":   # _chat ведёт свою историю сам
+                return
+            if not (res.get("raw") or intent in self._TALK_CONTENT):
+                return
+            say = res.get("say")
+            if not say:
+                return
+            hist, _ = self.history.get("all", (deque(maxlen=12), 0))
+            hist.append(("user", raw))
+            hist.append(("model", say))
+            self.history["all"] = (hist, time.time())
+        except Exception:
+            pass
+
+    def _secretary(self, t, raw, device, cfg):
+        try:
+            return self.sec.handle(self, t, raw, device, cfg)
+        except Exception:
+            log.exception("secretary handle")
+            return None
+
+    def _talk(self, t, raw, device, cfg):
+        if re.fullmatch(r"(стоп|стоп каспер|хватит|хорош(е|и)?|достаточно|замолчи|молчи|помолчи|тихо|всё хватит|"
+                        r"спасибо хватит|не надо|отмена|отмени)", t):
+            self.pending.pop(device, None)
+            return R("Молчу. Обращайся, если что.", "stop")
+        if re.search(r"(смен(и|им) тему|друг(ая|ую) тема|тему|о другом|давай о другом|забудь (эту )?тему|"
+                     r"переключись|поговорим о другом)", t) and len(t) < 40:
+            self.history["all"] = (deque(maxlen=12), 0)
+            self.pending.pop(device, None)
+            return R("Хорошо, сменим тему. О чём?", "switch", expect_reply=True)
+        return None
 
     def _p(self, raw):
         """Текст для разбора времени: украинский переводим в русские слова."""
@@ -177,6 +223,8 @@ class Brain:
             data["comment"] = raw.strip(" .,!?")
             self._ask_more(device, "crm_confirm", data)
             return R(self._crm_sys(data["sys"]).status_question(data), "crm_confirm", expect_reply=True)
+        if kind.startswith("sec_"):
+            return self.sec.cont(self, p, t, raw, device, cfg)
         if kind == "msg_reply_confirm":
             return msgs.confirm_reply(self, data, t in YES, device)
         if kind == "confirm_delete_note":
@@ -397,6 +445,13 @@ class Brain:
                 return R(f"Ты просил запомнить: {found}", "memory_recall")
             return R(NO_LLM, "no_llm")
         extra = self._memory_text()
+        # секретарь: кто такой пользователь + режим (дом/работа, один/не один) — для тона и персонализации
+        try:
+            for hint in (self.sec.profile_hint(), self.sec.mode_hint()):
+                if hint:
+                    extra = (extra + "\n\n" + hint) if extra else hint
+        except Exception:
+            pass
         if not self.no_cmd:
             extra = (extra + "\n\n" if extra else "") + learn.catalog_prompt(device)
         try:

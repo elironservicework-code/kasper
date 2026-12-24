@@ -35,6 +35,7 @@ import cluster                   # noqa: E402
 import msgs                      # noqa: E402
 import tg                        # noqa: E402
 import alerts                    # noqa: E402
+import secretary                 # noqa: E402
 
 VERSION = "1.1.0"
 ALLOWED_NETS = [ipaddress.ip_network(n) for n in (
@@ -188,6 +189,9 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/notes":
             rows = self.server.store.last_notes(20)
             return self._send(200, {"items": [{"id": i, "ts": ts, "text": t} for i, ts, t in rows]})
+        if u.path == "/api/help":
+            return self._send(200, {"text": secretary.SEC.teach_text(),
+                                    "lessons": [{"title": tt, "body": bb} for tt, bb in secretary.CURRICULUM]})
         self._send(404, {"error": "not found"})
 
     def do_POST(self):
@@ -212,6 +216,12 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/ask":
             text = str(body.get("text") or "")[:1000]
             lang = "uk" if body.get("lang") == "uk" else "ru"
+            ssid = str(body.get("ssid") or "")[:64]
+            if ssid:
+                try:
+                    secretary.SEC.on_network(device, ssid)
+                except Exception:
+                    pass
             # Если «Каспер» одновременно услышали несколько устройств — отвечает только одно.
             # Если в фразе названо устройство («…на домашнем ноутбуке») — отвечает и выполняет оно.
             cfg = kcfg.get()
@@ -470,6 +480,7 @@ def main():
 
     srv.brain.send_to_pc = send_to_pc
     threading.Thread(target=alerts.ALERTS.run, args=(srv,), daemon=True).start()
+    threading.Thread(target=secretary.SEC.run, args=(srv,), daemon=True).start()
     srv.brain.tg = tg.TG()
     threading.Thread(target=srv.brain.tg.start, args=(kcfg.get(),), daemon=True).start()
     threading.Thread(target=srv.brain.tg.loop_watch, args=(kcfg.get,), daemon=True).start()

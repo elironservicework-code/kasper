@@ -797,6 +797,23 @@ class KasperService : Service() {
                     Notifs.alert(this, "Каспер", if (ok) "Ответ отправлен в «${a.optString("chat")}»."
                         else "Не получилось ответить в «${a.optString("chat")}»: уведомление уже закрыто.")
                 }
+                "say" -> {
+                    // секретарь сам заговорил: разбор дня, сводка, напоминание, приветствие
+                    val txt = a.optString("text")
+                    if (txt.isNotEmpty()) {
+                        Notifs.alert(this, "Каспер", txt)
+                        queue.addLast(txt to "ru")
+                        if (mode == Mode.WAKE) speakQueued()
+                    }
+                }
+                "wake" -> {
+                    // побудка с нарастанием: поднимаем громкость по этапу, текст «вставай» приходит отдельным say
+                    val stage = a.optInt("stage", 1)
+                    if (a.optBoolean("loud", true)) {
+                        val vol = (40 + stage * 10).coerceAtMost(100)
+                        try { PhoneActions.volume(this, "set", vol) } catch (e: Exception) {}
+                    }
+                }
             }
         } catch (e: Exception) {
             Log.w(TAG, "remote action", e)

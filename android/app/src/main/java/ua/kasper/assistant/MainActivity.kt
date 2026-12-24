@@ -82,6 +82,26 @@ class MainActivity : AppCompatActivity() {
     // ------------------------------------------------------------ интерфейс
     private fun dp(v: Int) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
 
+    private fun showHelp() {
+        val api = Api.fromPrefs(this) ?: run { toast("Сначала отсканируй QR-код сервера."); return }
+        io.execute {
+            val text = try { api.help() } catch (e: Exception) { "" }
+            runOnUiThread {
+                val body = if (text.isNotEmpty()) text
+                    else "Не удалось загрузить обучение. Проверь связь с сервером и что сервер обновлён."
+                val tv = TextView(this).apply {
+                    setText(body); textSize = 15f; setPadding(dp(20), dp(16), dp(20), dp(16))
+                }
+                val sv = ScrollView(this).apply { addView(tv) }
+                android.app.AlertDialog.Builder(this)
+                    .setTitle("Как пользоваться Каспером")
+                    .setView(sv)
+                    .setPositiveButton("Понятно", null)
+                    .show()
+            }
+        }
+    }
+
     private fun buildUi(): ScrollView {
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -110,6 +130,7 @@ class MainActivity : AppCompatActivity() {
         col.addView(updView)
         updBtn = button("Проверить обновления") { updateClick() }
         button("Обновить сервер") { updateServer() }
+        button("Обучение — как пользоваться") { showHelp() }
 
         header("1. Связь с сервером")
         serverView = note("")

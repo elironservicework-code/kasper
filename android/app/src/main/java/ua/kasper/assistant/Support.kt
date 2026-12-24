@@ -203,6 +203,9 @@ class Api(private val primary: String, private val key: String, private val back
     fun updateServer(): JSONObject = request("POST", "/api/update", JSONObject())
 
     /** Команды для этого телефона, отданные с другого устройства («…на рабочем телефоне»). */
+    fun help(): String =
+        request("GET", "/api/help", null).optString("text")
+
     fun inbox(device: String): JSONArray =
         request("GET", "/api/inbox?device=" + URLEncoder.encode(device, "UTF-8"), null)
             .optJSONArray("items") ?: JSONArray()

@@ -12,6 +12,7 @@ import crm
 import devices
 import learn
 import kb
+import zim
 import obd
 import shop
 import msgs
@@ -99,8 +100,8 @@ class Brain:
                 log.info("learned %r -> %r", t, cmd)
                 return self._run_steps(learn.split(cmd), device, lang, "")
 
-        for fn in (self._talk, self._secretary, self._names, self._learn, self._nav, self._alerts, self._hours, self._msgs, self._shop, self._memory, self._small, self._time, self._wake_pc, self._crm,
-                   self._device, self._reminders, self._notes, self._weather, self._skills, self._kb, self._open,
+        for fn in (self._talk, self._secretary, self._names, self._learn, self._nav, self._alerts, self._hours, self._msgs, self._shop, self._memory, self._small, self._time, self._devcfg, self._wake_pc, self._crm,
+                   self._device, self._reminders, self._notes, self._weather, self._skills, self._triage, self._kb, self._open,
                    self._search, self._kb_auto):
             res = fn(t, text, device, cfg)
             if res:
@@ -172,6 +173,18 @@ class Brain:
             if t in NO:
                 return R("Хорошо.", "search_cancel")
             return self._do_search(t, device, cfg)
+        if kind == "triage":
+            if t in NO:
+                return R("Хорошо.", "triage_cancel")
+            base = (data or {}).get("base")
+            llm = self._llm_fn(cfg)
+            try:
+                ans = kb.docs_answer(t, llm, base=base, strict=True)
+            except services.LLMBusy:
+                ans = None
+            if ans:
+                return R(ans, "kb_docs", raw=True)
+            return None   # в базе не нашлось — отдаём обычной обработке/мозгу
         if kind == "reminder_text":
             if t in NO:
                 return R("Хорошо, не ставлю.", "reminder_cancel")
@@ -391,16 +404,60 @@ class Brain:
                      "weather_error")
 
     # ---------------- пробуждение ПК ----------------
+    def _devcfg(self, t, raw, device, cfg):
+        """Голосовая настройка устройств: MAC компьютера/ноутбука, адрес телевизора, офлайн-Википедия."""
+        # офлайн-Википедия (kiwix-serve). По умолчанию сервер kiwix на том же телефоне → 127.0.0.1:8080
+        if re.search(r"(википеди|вики|энциклопеди)", t):
+            if re.search(r"(выключи|отключи|убери|останови)\s+.*?(википед|вики|энциклопед)", t):
+                c = dict(kcfg.get()); c["kiwix_url"] = ""; kcfg.save(c)
+                return R("Выключил офлайн-Википедию. Отвечаю из своих баз и из интернета.",
+                         "kiwix_off", raw=True)
+            u = re.search(r"\b(https?://[^\s]+|\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?)\b", raw)
+            if re.search(r"(включи|подключи|запусти|адрес|задай|пропиши)\s*.*?(википед|вики|энциклопед)", t) or u:
+                if u:
+                    url = u.group(1)
+                    if not url.startswith("http"):
+                        url = "http://" + url
+                    if url.count(":") < 2:          # нет порта — ставим стандартный kiwix
+                        url = url.rstrip("/") + ":8080"
+                else:
+                    url = "http://127.0.0.1:8080"    # kiwix-serve на самом телефоне-сервере
+                c = dict(kcfg.get()); c["kiwix_url"] = url.rstrip("/"); kcfg.save(c)
+                return R(f"Включил офлайн-Википедию по адресу {c['kiwix_url']}. "
+                         f"Отвечать буду, пока запущен kiwix-serve с этим адресом. "
+                         f"Сначала ищу в своих базах, потом в Википедии, потом в интернете.",
+                         "kiwix_on", raw=True)
+        m = re.search(r"\b([0-9a-fA-F]{2}(?:[:\-][0-9a-fA-F]{2}){5})\b", raw)
+        if m and re.search(r"(mac|мак|физическ\w+ адрес)", t) and re.search(r"(компьютер|комп|пк|ноут)", t):
+            mac = m.group(1).replace("-", ":").lower()
+            c = dict(kcfg.get())
+            laptop = "ноут" in t
+            c["laptop_mac" if laptop else "pc_mac"] = mac
+            kcfg.save(c)
+            return R(f"Записал MAC {'ноутбука' if laptop else 'компьютера'}: {mac}. "
+                     f"Включи в BIOS пробуждение по сети — и я смогу его будить.", "devcfg_mac", raw=True)
+        ip = re.search(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", raw)
+        if ip and re.search(r"(адрес|ip|айпи|по адресу)", t) and re.search(r"(телевизор|телик|тв)", t):
+            c = dict(kcfg.get())
+            c["tv_addr"] = ip.group(1)
+            kcfg.save(c)
+            return R(f"Записал адрес телевизора: {ip.group(1)}. Включи на ТВ отладку по сети — "
+                     f"и я смогу им управлять: включать, громкость, приложения.", "devcfg_tv", raw=True)
+        return None
+
     def _wake_pc(self, t, raw, device, cfg):
-        if not re.search(r"(разбуди|включи|пробуди|запусти)\s+(мой\s+|домашний\s+)?"
-                         r"(компьютер|комп|пк|ноутбук)", t):
+        if not re.search(r"(разбуди|включи|пробуди|запусти|выведи из сна)\s+(мой\s+|домашний\s+|рабочий\s+)?"
+                         r"(компьютер|комп|пк|ноутбук|ноут)", t):
             return None
-        mac = cfg.get("pc_mac")
+        laptop = "ноут" in t
+        mac = (cfg.get("laptop_mac") if laptop else cfg.get("pc_mac")) or cfg.get("pc_mac")
         if not mac:
-            return R("Пробуждение компьютера мы ещё не настроили. Сделаем это на отдельном шаге.",
-                     "wake_not_configured")
-        return R("Бужу компьютер. Сработает, если телефон сейчас в домашнем Wi-Fi.",
-                 "wake_pc", action={"type": "wol", "mac": mac})
+            what = "ноутбука" if laptop else "компьютера"
+            return R(f"Пробуждение {what} ещё не настроено. Скажи мне его MAC-адрес "
+                     f"(«Каспер, mac {'ноутбука' if laptop else 'компьютера'} …») и включи в BIOS "
+                     f"пробуждение по сети.", "wake_not_configured", raw=True)
+        return R(f"Бужу {'ноутбук' if laptop else 'компьютер'}. Сработает, если он в домашней сети "
+                 f"и в BIOS включено пробуждение по сети.", "wake_pc", action={"type": "wol", "mac": mac}, raw=True)
 
     # ---------------- поиск ----------------
     def _search(self, t, raw, device, cfg):
@@ -728,6 +785,35 @@ class Brain:
             return None
         return lambda p: self.llm.ask(cfg, [], p, lang=self.lang)
 
+    # ситуативная помощь: короткий запрос без деталей → спросить обстановку, потом решить по базе
+    _TRIAGE = [
+        ("Первая помощь в беде",
+         r"^(окажи\s+|нужна\s+|надо\s+|дай\s+)?(перв(ая|ую|ой)\s+)?(медицинск\w*\s+)?помощь(\s+человеку)?$|"
+         r"^первая медицинск\w*$|^(нужна\s+)?скорая помощь$|^человеку плохо$|^помоги человеку$",
+         "Что случилось? Расскажи, что с человеком — и что есть под рукой."),
+        ("Помощь животным",
+         r"^(помощь|помоги|помочь)\s+(животн\w*|собак\w*|кошк\w*|коту|псу|скотин\w*|корове|козе|птице)$|"
+         r"^ветеринарн\w*\s+помощь$|^животному плохо$",
+         "Что с животным и какое оно? Опиши, что случилось и что есть под рукой."),
+        ("Добыча еды и охота",
+         r"(надо|нужно|хочу|как)\s+(добыть|убить|поймать|завалить|подстрелить)\s+"
+         r"(зверя|олен\w*|кабан\w*|дич\w*|птиц\w*|рыб\w*|ед\w*|мяс\w*|кролик\w*|зайц\w*)|"
+         r"^нужно (добыть|поймать) ед\w*$|^надо поохотиться$",
+         "Кого добываем и что под рукой? Назови, какие материалы и инструменты есть."),
+        ("Выживание",
+         r"^(выживани\w*|надо выжить|как выжить|я заблудил\w*|потерял\w*\s+в лесу|застрял\w*\s+в лесу)$",
+         "Расскажи обстановку: где ты, что случилось и что есть под рукой — помогу по шагам."),
+    ]
+
+    def _triage(self, t, raw, device, cfg):
+        if len(t.split()) > 5:
+            return None   # уже есть детали — пусть отвечает сразу, без переспроса
+        for base, rx, q in self._TRIAGE:
+            if re.search(rx, t):
+                self._ask_more(device, "triage", {"base": base}, ttl=5 * 60)
+                return R(q, "triage_ask", expect_reply=True, raw=True)
+        return None
+
     def _kb(self, t, raw, device, cfg):
         llm = self._llm_fn(cfg)
         code = obd.find_code(raw)
@@ -788,11 +874,22 @@ class Brain:
 
     def _kb_auto(self, t, raw, device, cfg):
         """Вопрос без явной команды: если он хорошо совпал со своими базами — отвечаем по ним."""
+        llm = self._llm_fn(cfg)
         try:
-            ans = kb.docs_answer(t, self._llm_fn(cfg), strict=False)
+            ans = kb.docs_answer(t, llm, strict=False)
         except services.LLMBusy:
             return None
-        return R(ans, "kb_auto", raw=True) if ans else None
+        if ans:
+            return R(ans, "kb_auto", raw=True)
+        # своих баз не хватило — ищем в больших офлайн-базах (офлайн-Википедия и пр.)
+        try:
+            if zim.available():
+                zans = zim.answer(t, llm)
+                if zans:
+                    return R(zans, "zim", raw=True)
+        except Exception:
+            pass
+        return None
 
     # ---------------- карты и маршруты (Google Maps) ----------------
     def _nav(self, t, raw, device, cfg):

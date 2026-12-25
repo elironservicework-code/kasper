@@ -36,6 +36,7 @@ import msgs                      # noqa: E402
 import tg                        # noqa: E402
 import alerts                    # noqa: E402
 import secretary                 # noqa: E402
+import voice                     # noqa: E402
 
 VERSION = "1.1.0"
 ALLOWED_NETS = [ipaddress.ip_network(n) for n in (
@@ -213,6 +214,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"ok": False, "error": str(e)[:200]})
         body = self._json_body()
         device = str(body.get("device") or "unknown")[:40]
+        if u.path == "/api/tts":
+            # приложение просит озвучку фразы: вернём аудио Gemini или {"offline":true}
+            cfg = kcfg.get()
+            text = str(body.get("text") or "")[:1000]
+            lang = "uk" if body.get("lang") == "uk" else "ru"
+            vname = str(body.get("voice") or "")          # приложение передаёт голос из ответа /api/ask
+            if not vname:                                 # запасной путь — по интенту
+                prov, vname, _c = voice.voice_for(str(body.get("intent") or ""), cfg)
+                if prov != "gemini":
+                    return self._send(200, {"offline": True})
+            r = voice.synth(text, vname, lang, cfg)
+            if r:
+                mime, audio = r
+                return self._send(200, body=audio, ctype=mime)
+            return self._send(200, {"offline": True})
         if u.path == "/api/ask":
             text = str(body.get("text") or "")[:1000]
             lang = "uk" if body.get("lang") == "uk" else "ru"
@@ -291,6 +307,14 @@ class Handler(BaseHTTPRequestHandler):
                 res["say"] = lang_uk.to_uk(res["say"])
             res["lang"] = out_lang
             res.pop("raw", None)
+            # подсказка приложению, каким голосом озвучить: gemini (Puck/Leda) или офлайн-Руслан
+            try:
+                prov, vname, _c = voice.voice_for(res.get("intent", ""), cfg)
+                res["tts"] = prov
+                if prov == "gemini":
+                    res["voice"] = vname
+            except Exception:
+                res["tts"] = "offline"
             return self._send(200, res)
         if u.path == "/api/pair/start":
             pairs = self.server.pairs

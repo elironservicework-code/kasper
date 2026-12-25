@@ -226,11 +226,14 @@ class Handler(BaseHTTPRequestHandler):
             if not vname:                                 # запасной путь — по интенту
                 prov, vname, _c = voice.voice_for(str(body.get("intent") or ""), cfg)
                 if prov != "gemini":
+                    voice.note_tts("", "offline-route")
                     return self._send(200, {"offline": True})
             r = voice.synth(text, vname, lang, cfg)
             if r:
                 mime, audio = r
+                voice.note_tts(vname, "ok %db" % len(audio))
                 return self._send(200, body=audio, ctype=mime)
+            voice.note_tts(vname, "synth-none")
             return self._send(200, {"offline": True})
         if u.path == "/api/ask":
             text = str(body.get("text") or "")[:1000]
@@ -316,6 +319,7 @@ class Handler(BaseHTTPRequestHandler):
                 res["tts"] = prov
                 if prov == "gemini":
                     res["voice"] = vname
+                voice.note_ask(res.get("intent", ""), prov, vname if prov == "gemini" else "")
             except Exception:
                 res["tts"] = "offline"
             return self._send(200, res)

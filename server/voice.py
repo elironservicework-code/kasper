@@ -171,6 +171,17 @@ def synth(text, voice, lang, cfg):
     return None
 
 
+LAST = {"ask": None, "tts": None}
+
+
+def note_ask(intent, prov, vname):
+    LAST["ask"] = {"intent": intent, "tts": prov, "voice": vname or ""}
+
+
+def note_tts(voice_in, outcome):
+    LAST["tts"] = {"voice_in": voice_in, "outcome": outcome}
+
+
 def check(cfg):
     """Диагностика: один реальный запрос к Gemini TTS, возвращает точную причину осечки.
     Открывается в браузере на телефоне-сервере: http://127.0.0.1:8765/api/voice_check"""
@@ -179,6 +190,7 @@ def check(cfg):
             "voice_home": cfg.get("voice_home") or "Leda",
             "voice_work": cfg.get("voice_work") or "Puck",
             "model_pref": cfg.get("tts_model") or "",
+            "last": LAST,
             "tries": []}
     if not key:
         info["result"] = "НЕТ ключа gemini_api_key в настройках"

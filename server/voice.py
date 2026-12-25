@@ -163,6 +163,54 @@ def synth(text, voice, lang, cfg):
     return None
 
 
+def check(cfg):
+    """Диагностика: один реальный запрос к Gemini TTS, возвращает точную причину осечки.
+    Открывается в браузере на телефоне-сервере: http://127.0.0.1:8765/api/voice_check"""
+    key = (cfg.get("gemini_api_key") or "").strip()
+    info = {"enabled": enabled(cfg), "key_present": bool(key),
+            "voice_home": cfg.get("voice_home") or "Leda",
+            "voice_work": cfg.get("voice_work") or "Puck",
+            "model_pref": cfg.get("tts_model") or "",
+            "tries": []}
+    if not key:
+        info["result"] = "НЕТ ключа gemini_api_key в настройках"
+        return info
+    vn = cfg.get("voice_home") or "Leda"
+    payload = json.dumps({
+        "contents": [{"parts": [{"text": "Проверка связи."}]}],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": vn}}},
+        },
+    }).encode()
+    for model in _models(cfg):
+        if not model:
+            continue
+        req = urllib.request.Request(API.format(model=model, key=key), data=payload,
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                data = json.loads(r.read().decode())
+            part = data["candidates"][0]["content"]["parts"][0]["inlineData"]
+            audio = base64.b64decode(part["data"])
+            info["result"] = "OK — голос Gemini работает"
+            info["model_ok"] = model
+            info["audio_bytes"] = len(audio)
+            info["mime"] = part.get("mimeType", "")
+            return info
+        except urllib.error.HTTPError as e:
+            body = ""
+            try:
+                body = e.read().decode("utf-8", "ignore")[:300]
+            except Exception:
+                pass
+            info["tries"].append({"model": model, "http": e.code, "body": body})
+        except Exception as e:
+            info["tries"].append({"model": model, "error": str(e)[:200]})
+    info["result"] = "НИ ОДНА модель не прошла — смотри tries"
+    return info
+
+
 def status(cfg):
     return {
         "enabled": enabled(cfg),

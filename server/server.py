@@ -42,7 +42,8 @@ VERSION = "1.1.0"
 ALLOWED_NETS = [ipaddress.ip_network(n) for n in (
     "127.0.0.0/8", "::1/128", "100.64.0.0/10", "fd7a:115c:a1e0::/48")]
 MAX_BODY = 16 * 1024
-NO_KEY_GET = ("/", "/index.html", "/api/pair/poll", "/app", "/app/kasper.apk", "/app/Kasper-PC.zip")
+NO_KEY_GET = ("/", "/index.html", "/api/pair/poll", "/app", "/app/kasper.apk", "/app/Kasper-PC.zip",
+              "/api/voice_check")
 NO_KEY_POST = ("/api/pair/start",)
 PAIR_TTL = 300
 
@@ -190,6 +191,8 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/notes":
             rows = self.server.store.last_notes(20)
             return self._send(200, {"items": [{"id": i, "ts": ts, "text": t} for i, ts, t in rows]})
+        if u.path == "/api/voice_check":
+            return self._send(200, voice.check(kcfg.get()))
         if u.path == "/api/help":
             return self._send(200, {"text": secretary.SEC.teach_text(),
                                     "lessons": [{"title": tt, "body": bb} for tt, bb in secretary.CURRICULUM]})

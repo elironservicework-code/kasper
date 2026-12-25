@@ -880,7 +880,7 @@ class KasperService : Service() {
 
     // «умная» озвучка: серьёзные ответы — голосом Gemini с сервера, на любой осечке — офлайн-Руслан
     private fun speakSmart(text: String, l: String, provider: String, voice: String, next: (() -> Unit)? = null) {
-        val a = api
+        val a = Api.fromPrefs(this)
         if (provider != "gemini" || voice.isBlank() || a == null || text.isBlank()) {
             speakNow(text, l, next); return
         }

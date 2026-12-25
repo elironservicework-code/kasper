@@ -580,6 +580,8 @@ class KasperService : Service() {
             var expect = false
             var silent = false
             var action: JSONObject? = null
+            var ttsProvider = "offline"
+            var ttsVoice = ""
             if (api == null) {
                 say = "Я ещё не подключён к серверу. Открой приложение Каспер и отсканируй QR-код."
             } else try {
@@ -589,6 +591,8 @@ class KasperService : Service() {
                 expect = r.optBoolean("expect_reply", false)
                 silent = r.optBoolean("silent", false)
                 action = r.optJSONObject("action")
+                ttsProvider = r.optString("tts", "offline")
+                ttsVoice = r.optString("voice", "")
             } catch (e: Api.AuthError) {
                 say = "Сервер не принял ключ. Отсканируй QR-код заново."
             } catch (e: Exception) {
@@ -603,7 +607,7 @@ class KasperService : Service() {
                 val after: () -> Unit = { afterReply(expect) }
                 val a = action
                 if (a != null) runAction(a, spoken, sayLang, after)
-                else speakNow(spoken, sayLang, after)
+                else speakSmart(spoken, sayLang, ttsProvider, ttsVoice, after)
             }
         }
     }
@@ -874,6 +878,34 @@ class KasperService : Service() {
         return out.filter { it.isNotBlank() }
     }
 
+    // «умная» озвучка: серьёзные ответы — голосом Gemini с сервера, на любой осечке — офлайн-Руслан
+    private fun speakSmart(text: String, l: String, provider: String, voice: String, next: (() -> Unit)? = null) {
+        val a = api
+        if (provider != "gemini" || voice.isBlank() || a == null || text.isBlank()) {
+            speakNow(text, l, next); return
+        }
+        listening = false
+        mode = Mode.SPEAKING
+        val seq = ++speakSeq
+        speaker.execute {
+            var played = false
+            try {
+                val pcm = a.tts(text, voice, l)
+                if (pcm != null && pcm.size > 64 && seq == speakSeq) {
+                    playPcm16(pcm, 24000)
+                    played = true
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "gemini tts", e)
+            }
+            if (played) {
+                main.post { if (seq == speakSeq && running) (next ?: { startWake() })() }
+            } else {
+                main.post { if (running) speakNow(text, l, next) }   // откат на Руслана
+            }
+        }
+    }
+
     private fun speakNow(text: String, l: String = lang, next: (() -> Unit)? = null) {
         listening = false
         mode = Mode.SPEAKING
@@ -925,6 +957,38 @@ class KasperService : Service() {
             track.write(samples, 0, samples.size, AudioTrack.WRITE_BLOCKING)
             track.play()
             Thread.sleep(samples.size * 1000L / rate + 60)
+        } finally {
+            try { track.stop() } catch (e: Exception) {}
+            track.release()
+        }
+    }
+
+    // проигрывание сырого PCM 16 бит (аудио от Gemini, 24кГц моно)
+    private fun playPcm16(raw: ByteArray, rate: Int) {
+        // отбросить WAV-заголовок, если он вдруг есть
+        var data = raw
+        var off = 0
+        if (raw.size > 44 && raw[0].toInt() == 'R'.code && raw[1].toInt() == 'I'.code &&
+            raw[2].toInt() == 'F'.code && raw[3].toInt() == 'F'.code) {
+            off = 44
+        }
+        val len = data.size - off
+        if (len < 2) return
+        val track = AudioTrack.Builder()
+            .setAudioAttributes(AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+            .setAudioFormat(AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(rate)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
+            .setTransferMode(AudioTrack.MODE_STATIC)
+            .setBufferSizeInBytes(len)
+            .build()
+        try {
+            track.write(data, off, len, AudioTrack.WRITE_BLOCKING)
+            track.play()
+            Thread.sleep(len * 1000L / (rate * 2) + 80)   // 2 байта на отсчёт
         } finally {
             try { track.stop() } catch (e: Exception) {}
             track.release()

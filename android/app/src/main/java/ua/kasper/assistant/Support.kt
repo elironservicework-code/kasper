@@ -210,6 +210,41 @@ class Api(private val primary: String, private val key: String, private val back
         request("GET", "/api/inbox?device=" + URLEncoder.encode(device, "UTF-8"), null)
             .optJSONArray("items") ?: JSONArray()
 
+    /** Озвучка фразы на сервере (Gemini). Вернёт сырой PCM-аудио или null (тогда приложение поёт офлайн). */
+    fun tts(text: String, voice: String, lang: String): ByteArray? {
+        val body = JSONObject().put("text", text).put("voice", voice).put("lang", lang)
+        val order = if (useBackup && backup.isNotBlank() && System.currentTimeMillis() < nextPrimaryTry)
+            listOf(backup) else listOf(primary, backup)
+        for (b in order) {
+            if (b.isBlank()) continue
+            try {
+                val audio = ttsTo(b, body)
+                if (audio != null) return audio
+            } catch (e: Exception) {
+            }
+        }
+        return null
+    }
+
+    private fun ttsTo(base: String, body: JSONObject): ByteArray? {
+        val c = URL(base + "/api/tts").openConnection() as HttpURLConnection
+        try {
+            c.requestMethod = "POST"
+            c.connectTimeout = 6000
+            c.readTimeout = 20000
+            c.setRequestProperty("X-Kasper-Key", key)
+            c.doOutput = true
+            c.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            c.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            if (c.responseCode != 200) return null
+            val ct = c.contentType ?: ""
+            if (!ct.startsWith("audio")) return null          // {"offline":true} → поём офлайн
+            return c.inputStream.use { it.readBytes() }
+        } finally {
+            c.disconnect()
+        }
+    }
+
     private fun request(method: String, path: String, body: JSONObject?): JSONObject {
         val now = System.currentTimeMillis()
         val order = if (useBackup && backup.isNotBlank() && now < nextPrimaryTry) listOf(backup) else listOf(primary, backup)

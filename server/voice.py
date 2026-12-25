@@ -43,7 +43,7 @@ _MODEL_OK = None   # кэш рабочего имени модели в рамк
 
 def _models(cfg):
     want = (cfg.get("tts_model") or "").strip()
-    cands = [want, "gemini-2.5-flash-preview-tts", "gemini-2.5-pro-preview-tts"]
+    cands = [want, "gemini-2.5-flash-preview-tts"]
     seen, out = set(), []
     for m in cands:
         if m and m not in seen:
@@ -122,11 +122,9 @@ def voice_for(intent, cfg):
         return ("offline", None, None)
     if is_simple(intent):
         return ("offline", None, None)      # простая команда → Руслан
-    if _blocked_today():
-        return ("offline", None, None)      # дневной лимит выбран → Руслан до завтра
     limit = int(cfg.get("tts_daily_limit") or 200)
     if used_today() >= limit:
-        return ("offline", None, None)
+        return ("offline", None, None)      # дневной счётчик выбран → Руслан до завтра
     cat = category(intent)
     voice = (cfg.get("voice_home") or "Leda") if cat == "home" else (cfg.get("voice_work") or "Puck")
     return ("gemini", voice, cat)
@@ -162,8 +160,7 @@ def synth(text, voice, lang, cfg):
             _note_ok()
             return (mime, audio)
         except urllib.error.HTTPError as e:
-            if e.code == 429:                               # дневной лимит Gemini
-                _note_blocked()
+            if e.code == 429:                               # лимит Gemini — эта фраза уйдёт Русланом
                 return None
             continue                                        # 404 и пр. — пробуем следующую модель
         except Exception:

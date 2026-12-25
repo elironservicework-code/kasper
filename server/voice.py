@@ -43,13 +43,21 @@ _MODEL_OK = None   # кэш рабочего имени модели в рамк
 
 def _models(cfg):
     want = (cfg.get("tts_model") or "").strip()
-    cands = [want, "gemini-2.5-flash-preview-tts", "gemini-2.5-pro-preview-tts",
-             "gemini-2.5-flash-tts", "gemini-flash-latest-tts"]
+    cands = [want, "gemini-2.5-flash-preview-tts", "gemini-2.5-pro-preview-tts"]
     seen, out = set(), []
     for m in cands:
         if m and m not in seen:
             seen.add(m); out.append(m)
     return out
+
+
+def _say(text, lang):
+    """Префикс-инструкция, чтобы модель ОЗВУЧИЛА текст, а не ответила на него.
+    Модель произносит только то, что после двоеточия (как в примере Google 'Say cheerfully: ...')."""
+    text = (text or "").strip()
+    if lang == "uk":
+        return "Скажи спокійно: " + text
+    return "Скажи спокойно: " + text
 
 
 def _today():
@@ -132,7 +140,7 @@ def synth(text, voice, lang, cfg):
     if not key or not (text or "").strip():
         return None
     payload = json.dumps({
-        "contents": [{"parts": [{"text": text[:900]}]}],
+        "contents": [{"parts": [{"text": _say(text, lang)[:950]}]}],
         "generationConfig": {
             "responseModalities": ["AUDIO"],
             "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}},
@@ -177,7 +185,7 @@ def check(cfg):
         return info
     vn = cfg.get("voice_home") or "Leda"
     payload = json.dumps({
-        "contents": [{"parts": [{"text": "Проверка связи."}]}],
+        "contents": [{"parts": [{"text": _say("Проверка связи, раз, два, три.", "ru")}]}],
         "generationConfig": {
             "responseModalities": ["AUDIO"],
             "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": vn}}},

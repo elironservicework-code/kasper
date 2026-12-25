@@ -183,7 +183,8 @@ def check(cfg):
     """Диагностика: один реальный запрос к Gemini TTS, возвращает точную причину осечки.
     Открывается в браузере на телефоне-сервере: http://127.0.0.1:8765/api/voice_check"""
     key = (cfg.get("gemini_api_key") or "").strip()
-    info = {"enabled": enabled(cfg), "key_present": bool(key),
+    info = {"build": "v3-unblocked",
+            "enabled": enabled(cfg), "key_present": bool(key),
             "voice_home": cfg.get("voice_home") or "Leda",
             "voice_work": cfg.get("voice_work") or "Puck",
             "model_pref": cfg.get("tts_model") or "",

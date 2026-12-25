@@ -6,6 +6,7 @@ import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -72,6 +73,7 @@ class KasperService : Service() {
         private val YES_RE = Regex("^(да|так|ага|угу|давай|конечно|звони|звони давай|подтверждаю|да да|так так|авжеж|звісно|дзвони)\\b")
         private val NO_RE = Regex("^(нет|ні|не|не надо|не треба|отмена|скасуй|стоп)\\b")
         private val STOP_RE = Regex("(стоп|хватит|выключи|вимкни|досить|тихо|заткнись)")
+        private val BARGE_RE = Regex("(стоп|хватит|замолчи|заткнись|помолчи|погоди|подожди|тихо|досить|помовч|зачекай)")
         private val UK_LOCAL = mapOf(
             "Слушаю" to "Слухаю", "Не расслышал." to "Не розчув.",
             "Нет связи с сервером Каспера. Проверь интернет и Tailscale." to
@@ -137,6 +139,8 @@ class KasperService : Service() {
     private var sysTts: TextToSpeech? = null
     private var wakeRing: android.media.Ringtone? = null
     @Volatile private var speakSeq = 0
+    @Volatile private var speakingText = ""           // что Каспер сейчас говорит — для эхо-защиты перебивки
+    @Volatile private var speakTrack: AudioTrack? = null  // текущий звук — чтобы оборвать на перебивке
     private val queue = ArrayDeque<Pair<String, String>>()
 
     private var wakeLock: PowerManager.WakeLock? = null
@@ -313,12 +317,14 @@ class KasperService : Service() {
                     needReset = true
                 }
                 val n = record.read(buf, 0, buf.size)
-                if (n <= 0 || !listening) continue
+                val barge = (mode == Mode.SPEAKING)   // слушаем и пока Каспер говорит — для перебивки
+                if (n <= 0 || (!listening && !barge)) continue
                 if (needReset) { rec.reset(); needReset = false }
                 if (!rec.acceptWaveForm(buf, n)) continue
                 val res = try { JSONObject(rec.result) } catch (e: Exception) { continue }
                 val text = res.optString("text").trim()
                 if (text.isEmpty()) continue
+                if (barge) { main.post { onBargeIn(text) }; continue }
                 val arr = res.optJSONArray("result")
                 val words = if (arr == null) emptyList() else (0 until arr.length()).map { arr.getJSONObject(it) }
                 main.post { onText(text, words) }
@@ -440,6 +446,50 @@ class KasperService : Service() {
             else -> {}
         }
     }
+
+    // Перебивка: пока Каспер говорит, услышал «стоп» или своё имя — замолкает и слушает.
+    // В наушниках чисто (нет эха). На динамике эхо-защита: не реагируем на собственные слова.
+    private fun onBargeIn(text: String) {
+        if (mode != Mode.SPEAKING) return
+        val t = text.lowercase().trim()
+        if (t.length < 3) return
+        val self = speakingText
+        if (self.isNotEmpty() && self.contains(t)) return     // это свой же голос из динамика — игнор
+        val stop = BARGE_RE.containsMatchIn(t)
+        // на имя реагируем, только если оно не звучит в собственной фразе (или в наушниках эха нет)
+        val wake = WAKE_RE.containsMatchIn(t) && (headphonesOn() || !self.contains("каспер"))
+        if (!stop && !wake) return
+        speakSeq++            // прерывает цикл воспроизведения в speakNow/speakSmart
+        stopSpeaking()        // гасим текущий звук немедленно
+        speakingText = ""
+        needReset = true
+        if (wake) {
+            val hit = Phrases.find(prefs.wakePhrase, t)
+            val rest = if (hit != null) Phrases.words(t).drop(hit.last + 1).joinToString(" ").trim() else ""
+            inDialog = true
+            if (rest.length >= 2) process(rest, "ru") else listenCommand(null)
+        } else {
+            beep(); startWake()
+        }
+    }
+
+    private fun stopSpeaking() {
+        speakTrack?.let { tk ->
+            try { tk.pause() } catch (e: Exception) {}
+            try { tk.flush() } catch (e: Exception) {}
+            try { tk.stop() } catch (e: Exception) {}
+        }
+    }
+
+    private fun headphonesOn(): Boolean = try {
+        val am = getSystemService(AUDIO_SERVICE) as AudioManager
+        am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
+            it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+            it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+        }
+    } catch (e: Exception) { false }
 
     // ------------------------------------------------------------ Google
     private fun recognizerIntent(): Intent {
@@ -886,6 +936,7 @@ class KasperService : Service() {
         }
         listening = false
         mode = Mode.SPEAKING
+        speakingText = text.lowercase()
         val seq = ++speakSeq
         speaker.execute {
             var played = false
@@ -909,6 +960,7 @@ class KasperService : Service() {
     private fun speakNow(text: String, l: String = lang, next: (() -> Unit)? = null) {
         listening = false
         mode = Mode.SPEAKING
+        speakingText = text.lowercase()
         val seq = ++speakSeq
         val done = {
             main.post { if (seq == speakSeq && running) (next ?: { startWake() })() }
@@ -953,11 +1005,13 @@ class KasperService : Service() {
             .setTransferMode(AudioTrack.MODE_STATIC)
             .setBufferSizeInBytes(samples.size * 4)
             .build()
+        speakTrack = track
         try {
             track.write(samples, 0, samples.size, AudioTrack.WRITE_BLOCKING)
             track.play()
             Thread.sleep(samples.size * 1000L / rate + 60)
         } finally {
+            if (speakTrack === track) speakTrack = null
             try { track.stop() } catch (e: Exception) {}
             track.release()
         }
@@ -985,11 +1039,13 @@ class KasperService : Service() {
             .setTransferMode(AudioTrack.MODE_STATIC)
             .setBufferSizeInBytes(len)
             .build()
+        speakTrack = track
         try {
             track.write(data, off, len, AudioTrack.WRITE_BLOCKING)
             track.play()
             Thread.sleep(len * 1000L / (rate * 2) + 80)   // 2 байта на отсчёт
         } finally {
+            if (speakTrack === track) speakTrack = null
             try { track.stop() } catch (e: Exception) {}
             track.release()
         }

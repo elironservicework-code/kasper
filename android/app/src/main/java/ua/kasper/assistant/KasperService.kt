@@ -5,6 +5,10 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
@@ -141,6 +145,7 @@ class KasperService : Service() {
     @Volatile private var speakSeq = 0
     @Volatile private var speakingText = ""           // что Каспер сейчас говорит — для эхо-защиты перебивки
     @Volatile private var speakTrack: AudioTrack? = null  // текущий звук — чтобы оборвать на перебивке
+    private var netCb: ConnectivityManager.NetworkCallback? = null  // слежение за приходом в сеть
     private val queue = ArrayDeque<Pair<String, String>>()
 
     private var wakeLock: PowerManager.WakeLock? = null
@@ -175,6 +180,7 @@ class KasperService : Service() {
         poller.scheduleWithFixedDelay({ pollReminders() }, 10, 30, TimeUnit.SECONDS)
         poller.scheduleWithFixedDelay({ pollInbox() }, 5, 5, TimeUnit.SECONDS)
         poller.scheduleWithFixedDelay({ try { Notifs.watchEnsure(this) } catch (e: Exception) {} }, 20, 60, TimeUnit.SECONDS)
+        watchNetwork()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -202,6 +208,7 @@ class KasperService : Service() {
         running = false
         listening = false
         mode = Mode.STOPPED
+        unwatchNetwork()
         try { recognizer?.destroy() } catch (e: Exception) {}
         try { audioThread?.join(1500) } catch (e: Exception) {}
         poller.shutdownNow()
@@ -320,7 +327,14 @@ class KasperService : Service() {
                 val barge = (mode == Mode.SPEAKING)   // слушаем и пока Каспер говорит — для перебивки
                 if (n <= 0 || (!listening && !barge)) continue
                 if (needReset) { rec.reset(); needReset = false }
-                if (!rec.acceptWaveForm(buf, n)) continue
+                if (!rec.acceptWaveForm(buf, n)) {
+                    // внутри фразы Vosk финал не отдаёт — для быстрой перебивки смотрим частичный результат
+                    if (barge) {
+                        val p = try { JSONObject(rec.partialResult).optString("partial").trim() } catch (e: Exception) { "" }
+                        if (p.length >= 3) main.post { onBargeIn(p) }
+                    }
+                    continue
+                }
                 val res = try { JSONObject(rec.result) } catch (e: Exception) { continue }
                 val text = res.optString("text").trim()
                 if (text.isEmpty()) continue
@@ -491,6 +505,41 @@ class KasperService : Service() {
         }
     } catch (e: Exception) { false }
 
+    // имя текущей Wi-Fi сети (нужно для встречи «дома/на работе»). Пустая строка, если нет доступа.
+    private fun currentSsid(): String = try {
+        val wifi = applicationContext.getSystemService(WIFI_SERVICE) as android.net.wifi.WifiManager
+        val s = (wifi.connectionInfo?.ssid ?: "").trim('"')
+        if (s.isBlank() || s.equals("<unknown ssid>", true) || s == "0x") "" else s
+    } catch (e: Exception) { "" }
+
+    // как только телефон вошёл в Wi-Fi — сообщаем серверу имя сети, чтобы Каспер встретил
+    private fun watchNetwork() {
+        try {
+            val cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
+            val req = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build()
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    main.postDelayed({
+                        if (!running) return@postDelayed
+                        val ssid = currentSsid()
+                        if (ssid.isNotBlank()) io.execute {
+                            try { Api.fromPrefs(this@KasperService)?.net(DEVICE, ssid) } catch (e: Exception) {}
+                        }
+                    }, 1500)   // дать Wi-Fi устаканиться, чтобы имя сети прочиталось
+                }
+            }
+            cm.registerNetworkCallback(req, cb)
+            netCb = cb
+        } catch (e: Exception) {}
+    }
+
+    private fun unwatchNetwork() {
+        netCb?.let {
+            try { (getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager).unregisterNetworkCallback(it) } catch (e: Exception) {}
+        }
+        netCb = null
+    }
+
     // ------------------------------------------------------------ Google
     private fun recognizerIntent(): Intent {
         val primary = if (prefs.lang == "uk") "uk-UA" else "ru-RU"
@@ -635,7 +684,7 @@ class KasperService : Service() {
             if (api == null) {
                 say = "Я ещё не подключён к серверу. Открой приложение Каспер и отсканируй QR-код."
             } else try {
-                val r = api.ask(text, DEVICE, l)
+                val r = api.ask(text, DEVICE, l, currentSsid())
                 say = r.optString("say", "")
                 sayLang = r.optString("lang", l)
                 expect = r.optBoolean("expect_reply", false)

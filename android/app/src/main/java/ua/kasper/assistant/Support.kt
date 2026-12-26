@@ -173,8 +173,12 @@ class Api(private val primary: String, private val key: String, private val back
         }
     }
 
-    fun ask(text: String, device: String, lang: String = "ru"): JSONObject =
-        request("POST", "/api/ask", JSONObject().put("text", text).put("device", device).put("lang", lang))
+    fun ask(text: String, device: String, lang: String = "ru", ssid: String = ""): JSONObject =
+        request("POST", "/api/ask", JSONObject().put("text", text).put("device", device).put("lang", lang).put("ssid", ssid))
+
+    /** Сообщить серверу, в какую сеть вошли (для встречи «дома/на работе»). */
+    fun net(device: String, ssid: String): JSONObject =
+        request("POST", "/api/net", JSONObject().put("device", device).put("ssid", ssid))
 
     fun due(device: String): JSONArray =
         request("GET", "/api/reminders/due?device=" + URLEncoder.encode(device, "UTF-8"), null)

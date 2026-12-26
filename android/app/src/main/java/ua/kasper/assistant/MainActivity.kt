@@ -352,7 +352,7 @@ class MainActivity : AppCompatActivity() {
             stopService(Intent(this, KasperService::class.java))
             statusView.postDelayed({ refresh() }, 300)
         } else {
-            val need = mutableListOf(Manifest.permission.RECORD_AUDIO)
+            val need = mutableListOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.ACCESS_FINE_LOCATION)
             if (Build.VERSION.SDK_INT >= 33) need += Manifest.permission.POST_NOTIFICATIONS
             val missing = need.filter {
                 ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED

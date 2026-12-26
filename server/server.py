@@ -217,6 +217,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"ok": False, "error": str(e)[:200]})
         body = self._json_body()
         device = str(body.get("device") or "unknown")[:40]
+        if u.path == "/api/net":
+            # телефон вошёл в сеть — отдаём секретарю, он решит про встречу «дома/на работе»
+            try:
+                s = str(body.get("ssid") or "")[:64]
+                if s:
+                    secretary.SEC.on_network(device, s)
+            except Exception:
+                pass
+            return self._send(200, {"ok": True})
         if u.path == "/api/tts":
             # приложение просит озвучку фразы: вернём аудио Gemini или {"offline":true}
             cfg = kcfg.get()
